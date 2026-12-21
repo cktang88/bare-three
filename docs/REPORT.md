@@ -344,16 +344,18 @@ How we got there:
   - **Result**, tideway with all 97 lights, 2 views at 480×270: **60 s / 3.2 GB → 16.9 s / 1.86 GB**, pixels identical; the second view takes **0.24 s** instead of 20.7 s, because view-dependent light culling no longer recompiles anything. That beats the game's 8-light pool (19 s) while lighting with every light. With only 8 lights the loop is slower than unrolled code (first frame 17.9 s vs 13.6 s), hence the threshold.
   - `test/dawn.test.mjs` renders a scene with 24 point lights, an environment map, a light map, a shadowed sun and fog both ways (max 6 levels apart, mean 0.02: the loop sums in another float order). Pointed at a r186 install (`THREE_R186_ROOT`), it fails without the fix (mean 35.7).
 
-**All six maps** (480×270, 2 views; level build 1.5–7 s included; hq wall and peak RSS, wasm/js total job time):
+**All six maps** (480×270, 2 views, one run at a time; wall time from spawn to exit including the 1.5–7 s level build, and peak RSS; `sharp` and `@napi-rs/canvas` installed):
 
 | map | point lights | wasm | js | hq | dawn |
 |---|---|---|---|---|---|
-| depot (640×360) | 24 | 2.8 s | 7.2 s | 6.5 s, 737 MB | 15.3 s, 1.84 GB |
-| orchard | | 2.7 s | 3.7 s | 5.1 s, 465 MB | |
-| keel | | 2.3 s | 3.3 s | 3.8 s, 390 MB | |
-| caldera | | 2.2 s | 3.6 s | 4.4 s, 426 MB | |
-| saffron | | 2.6 s | 4.0 s | 4.8 s, 449 MB (canvas signs with @napi-rs/canvas) | |
-| tideway | 97 | 7.1 s | 9.8 s | 10.4 s, 700 MB | 18.5 s, 1.84 GB (was 69 s, 3.2 GB) |
+| depot | 24 | 4.1 s, 496 MB | 5.7 s, 644 MB | 7.0 s, 658 MB | 15.6 s, 1.53 GB |
+| orchard | | 2.6 s, 388 MB | 3.8 s, 488 MB | 4.8 s, 502 MB | 10.1 s, 1.25 GB |
+| keel | | 2.2 s, 318 MB | 3.1 s, 407 MB | 3.9 s, 417 MB | 9.4 s, 1.14 GB |
+| caldera | | 2.2 s, 368 MB | 3.2 s, 460 MB | 4.5 s, 485 MB | 9.9 s, 1.20 GB |
+| saffron | | 2.7 s, 389 MB | 4.0 s, 485 MB | 4.6 s, 520 MB | 11.1 s, 1.29 GB |
+| tideway | 97 | 8.6 s, 822 MB | 9.4 s, 973 MB | 9.8 s, 946 MB | 20.5 s, 1.95 GB (light pool); 16.9 s, 1.86 GB with all 97 lights via `DynamicLighting` (was 69 s, 3.2 GB) |
+
+![](img/fps-maps.jpg)
 
 Every map renders on every CPU backend. Canvas-2D textures (saffron's banners and rugs) need `@napi-rs/canvas`. Without it they are blank, which is what showed up as white rectangles.
 
