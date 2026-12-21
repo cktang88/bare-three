@@ -81,9 +81,11 @@ export async function createDawnRenderer(THREE, opts) {
     async render(scene, camera) {
       const t0 = performance.now();
       renderer.updateFrame?.();
+      prepareForWebGPU(scene, THREE);
       renderer.setRenderTarget(rt);
       renderer.render(scene, camera);
       stats.triangles = renderer.info.render.triangles;
+      freeUploaded(renderer);
       const px = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, W, H);
       const h16 = new Uint16Array(px.buffer, px.byteOffset, px.byteLength / 2);
       const stride = px.byteLength === W * H * 8 ? W * 4 : Math.ceil((W * 8) / 256) * 128; // r186 pads rows to 256 bytes
@@ -107,6 +109,51 @@ export async function createDawnRenderer(THREE, opts) {
     },
     dispose() { rt.dispose(); const dev = renderer.backend?.device; renderer.dispose(); dev?.destroy?.(); },
   };
+}
+
+const prepared = new WeakSet();
+const cpuDecoded = new Set(); // data textures we created from CPU-decoded images, freed once uploaded
+/**
+ * Make WebGL-era scenes digestible for WebGPURenderer on Dawn, once per geometry/texture:
+ *  - Float16BufferAttribute (half-float vertices, e.g. compacted positions): three r186's WebGPU backend widens
+ *    every non-normalized Uint16Array to Uint32Array, half floats included, and then asks for the invalid vertex
+ *    format "float16x3". Decode them to Float32BufferAttribute instead.
+ *  - CPU-decoded images ({ data, width, height }, see node-images.mjs) on plain Textures: upload as data textures.
+ */
+function prepareForWebGPU(scene, THREE) {
+  const fromHalf = halfToFloat();
+  const texture = (t) => {
+    if (!t?.isTexture || prepared.has(t)) return; prepared.add(t);
+    const img = t.image;
+    if (img?.data && !t.isDataTexture && !t.isCubeTexture && !t.isCompressedTexture) { t.isDataTexture = true; t.needsUpdate = true; cpuDecoded.add(t); }
+  };
+  scene.traverse((o) => {
+    const g = o.geometry;
+    if (g && !prepared.has(g)) {
+      prepared.add(g);
+      for (const [name, a] of Object.entries(g.attributes)) {
+        if (!a.isFloat16BufferAttribute && !a.data?.array) continue;
+        if (a.isFloat16BufferAttribute) {
+          const f = new Float32Array(a.array.length);
+          for (let i = 0; i < f.length; i++) f[i] = fromHalf[a.array[i]];
+          g.setAttribute(name, new THREE.BufferAttribute(f, a.itemSize, a.normalized));
+        }
+      }
+    }
+    for (const m of Array.isArray(o.material) ? o.material : o.material ? [o.material] : []) for (const v of Object.values(m)) texture(v);
+  });
+  texture(scene.background); texture(scene.environment);
+}
+
+/** Drop the CPU copy of decoded images once three has uploaded them (lavapipe keeps its own copy in host memory). */
+function freeUploaded(renderer) {
+  const textures = renderer._textures;
+  if (!textures?.has) return;
+  for (const t of cpuDecoded) {
+    if (!textures.has(t)) continue;
+    const d = textures.get(t);
+    if (d?.initialized && d.version === t.version && t.image?.data) { t.image.data = null; cpuDecoded.delete(t); }
+  }
 }
 
 let HF = null, HS = null;

@@ -18,12 +18,14 @@
 //   cols        tiles per row in the output sheet (default: one row up to 4 tiles, else a square grid)
 //   shadows     shadow maps on/off (default on)        points  'webgpu' (1 px) | 'webgl' (PointsMaterial.size)
 //   keepAspect  keep the camera's aspect instead of fitting it to the tile
+//   maxtex      largest texture side when decoding lazily loaded images (default: half the output size rounded up to a power of two, 256-2048)
 // Limits: at most BARE_THREE_MAX_MPX (default 64) million rendered pixels per job (tiles x w x h x ss^2).
 import { createSoftRenderer } from './softrender.mjs';
 import { createWasmRenderer } from './softwasm.mjs';
 import { createHQRenderer } from './hq.mjs';
 import { createDawnRenderer, usesTSL } from './dawn.mjs';
 import { encodePNG } from './png.mjs';
+import { prepareImages } from './node-images.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -113,6 +115,10 @@ export async function runJob(job, THREE, TSL = null) {
   const ropts = { width: W * SS, height: H * SS, toneMapping: tm, exposure: +(job.exposure ?? 1) };
   ropts.points = job.points ?? (THREE.WebGPURenderer ? 'webgpu' : 'webgl');
   ropts.shadows = bool(job.shadows, true);
+  // lazily decoded images (node-images.mjs): decode what the visible scene uses, sized for this output
+  // a texture rarely covers more than half the frame at full detail; trilinear mips pick lower levels anyway
+  const maxTex = +(job.maxtex ?? Math.min(2048, Math.max(256, 2 ** Math.ceil(Math.log2(Math.max(W, H) * SS)) / 2)));
+  const images = backend === 'wasm' ? null : await prepareImages(scene, { maxSize: maxTex });
   const r = backend === 'js' ? createSoftRenderer(ropts) : backend === 'wasm' ? await createWasmRenderer(ropts) : backend === 'dawn' ? await createDawnRenderer(THREE, ropts) : createHQRenderer(ropts);
 
   const SW = W * cols, sheet = new Uint8Array(SW * H * rows * 4);
@@ -148,7 +154,7 @@ export async function runJob(job, THREE, TSL = null) {
   const tmp = `${out}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tmp, encodePNG(sheet, SW, H * rows)); fs.renameSync(tmp, out);
   return {
-    out, width: SW, height: H * rows, tiles, backend, ...(autoReason ? { autoReason } : {}), triangles: tris,
+    out, width: SW, height: H * rows, tiles, backend, ...(autoReason ? { autoReason } : {}), triangles: tris, ...(images?.decoded ? { images } : {}),
     ms: { load: Math.round(tLoad - t0), frames: times, png: Math.round(performance.now() - tRender), total: Math.round(performance.now() - t0) },
   };
 }
