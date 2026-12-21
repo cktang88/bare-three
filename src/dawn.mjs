@@ -63,37 +63,68 @@ export async function createDawnRenderer(THREE, opts) {
   await renderer.init();
   if (opts.shadows !== false) { renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap; }
   const rt = new THREE.RenderTarget(W, H, { type: THREE.HalfFloatType });
+  // r187+ starts its internal frame loop on the first render() and r188 lets us drive it (frameAutoUpdate);
+  // r186 starts it in init(), where (through the rAF polyfill) it resets renderer.info every tick: stop it.
+  if ('frameAutoUpdate' in renderer) renderer.frameAutoUpdate = false; else renderer._animation?.stop?.();
   const out8 = new Uint8ClampedArray(W * H * 4), c = new Float64Array(3);
   const stats = { ms: 0, triangles: 0, backend: renderer.backend.constructor.name };
-  const half = THREE.DataUtils.fromHalfFloat;
   const state = { toneMapping: opts.toneMapping ?? 'none', exposure: opts.exposure ?? 1 };
   return {
     stats, state, renderer, width: W, height: H,
     async render(scene, camera) {
       const t0 = performance.now();
+      renderer.updateFrame?.();
       renderer.setRenderTarget(rt);
       renderer.render(scene, camera);
+      stats.triangles = renderer.info.render.triangles;
       const px = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, W, H);
       const h16 = new Uint16Array(px.buffer, px.byteOffset, px.byteLength / 2);
-      const stride = px.byteLength === W * H * 8 ? W * 4 : Math.ceil((W * 8) / 256) * 128; // rows padded to 256 bytes
+      const stride = px.byteLength === W * H * 8 ? W * 4 : Math.ceil((W * 8) / 256) * 128; // r186 pads rows to 256 bytes
       const ex = state.exposure, tm = state.toneMapping === 'aces';
-      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-        const i = y * stride + x * 4, o = (y * W + x) * 4;
-        let r = half(h16[i]) * ex, g = half(h16[i + 1]) * ex, b = half(h16[i + 2]) * ex;
-        if (tm) { aces(r, g, b, c); r = c[0]; g = c[1]; b = c[2]; }
-        out8[o] = enc(r); out8[o + 1] = enc(g); out8[o + 2] = enc(b); out8[o + 3] = 255;
+      if (!tm && ex === 1) {
+        // the common case: half float -> sRGB byte in one table lookup per channel
+        const L = halfToSRGB8();
+        for (let y = 0; y < H; y++) for (let x = 0, i = y * stride, o = y * W * 4; x < W; x++, i += 4, o += 4) {
+          out8[o] = L[h16[i]]; out8[o + 1] = L[h16[i + 1]]; out8[o + 2] = L[h16[i + 2]]; out8[o + 3] = 255;
+        }
+      } else {
+        const F = halfToFloat();
+        for (let y = 0; y < H; y++) for (let x = 0, i = y * stride, o = y * W * 4; x < W; x++, i += 4, o += 4) {
+          let r = F[h16[i]] * ex, g = F[h16[i + 1]] * ex, b = F[h16[i + 2]] * ex;
+          if (tm) { aces(r, g, b, c); r = c[0]; g = c[1]; b = c[2]; }
+          out8[o] = enc(r); out8[o + 1] = enc(g); out8[o + 2] = enc(b); out8[o + 3] = 255;
+        }
       }
       stats.ms = performance.now() - t0;
-      stats.triangles = renderer.info.render.triangles;
       return out8;
     },
-    dispose() { rt.dispose(); renderer.dispose(); },
+    dispose() { rt.dispose(); const dev = renderer.backend?.device; renderer.dispose(); dev?.destroy?.(); },
   };
 }
 
-/** Does any material in the scene carry TSL node overrides the CPU backends cannot evaluate? */
+let HF = null, HS = null;
+/** IEEE half -> float for all 65536 bit patterns (256 KB, built once). */
+function halfToFloat() {
+  if (HF) return HF;
+  HF = new Float32Array(65536);
+  for (let h = 0; h < 65536; h++) {
+    const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
+    HF[h] = e === 0 ? s * m * 2 ** -24 : e === 31 ? (m ? NaN : s * Infinity) : s * (1 + m / 1024) * 2 ** (e - 15);
+  }
+  return HF;
+}
+/** half -> clamped sRGB byte (64 KB, built once). */
+function halfToSRGB8() {
+  if (HS) return HS;
+  const F = halfToFloat(); HS = new Uint8Array(65536);
+  for (let h = 0; h < 65536; h++) HS[h] = enc(F[h] || 0);
+  return HS;
+}
+
+/** Does the scene use TSL nodes the CPU backends cannot evaluate (material node slots, or scene-level nodes)? */
 export function usesTSL(scene) {
   const keys = ['colorNode', 'positionNode', 'normalNode', 'outputNode', 'fragmentNode', 'vertexNode', 'emissiveNode', 'opacityNode', 'roughnessNode', 'metalnessNode', 'lightsNode', 'envNode', 'aoNode', 'backdropNode', 'mrtNode', 'castShadowNode', 'receivedShadowNode', 'maskNode', 'depthNode'];
+  for (const k of ['backgroundNode', 'environmentNode', 'fogNode']) if (scene[k]) return `Scene.${k}`;
   let found = null;
   scene.traverse((o) => {
     for (const m of Array.isArray(o.material) ? o.material : o.material ? [o.material] : []) if (!found) for (const k of keys) if (m[k]) { found = `${m.type}.${k}`; break; }
