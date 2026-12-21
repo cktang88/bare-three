@@ -27,6 +27,7 @@
   "devDependencies": {
     "three": "^0.186.1",
     "tsx": "^4.23.16",
+    "vite": "^8.4.5",
     "webgpu": "^0.6.2"
   }
 }

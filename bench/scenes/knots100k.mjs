@@ -11,7 +11,7 @@ export default async (THREE) => {
     const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color().setHSL(i / 25, 0.6, 0.5), roughness: 0.5 }));
     m.position.set((i % 5 - 2) * 2.5, 1.2, (Math.floor(i / 5) - 2) * 2.5); scene.add(m); verts += g.attributes.position.count;
   }
-  if (process.env.LR_VERBOSE) console.log('verts', verts);
+  if (globalThis.process?.env?.LR_VERBOSE) console.log('verts', verts);
   const camera = new THREE.PerspectiveCamera(45, 4 / 3, 0.1, 200); camera.position.set(10, 9, 12); camera.lookAt(0, 0.5, 0);
   const frames = [0, 1, 2].map((t) => ({ t, before: () => { scene.children.forEach((c, k) => { if (k > 2) c.rotation.y = t * 0.6 + k; }); } }));
   return { scene, camera, frames };
