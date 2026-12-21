@@ -28,6 +28,16 @@ This report records everything we tried, with the measurements. Numbers are wall
 | **`hq`**: JS deferred per-pixel PBR (IBL, shadows, transmission) | 0.8–1.2 s | 95–133 MB | close to three (MAE 1–3/255) |
 | any backend through the **warm daemon** (curl client) | **~95 ms** per warm shot (wasm) | daemon ~170–200 MB PSS for 2 workers, shared by all agents | the agent path |
 
+**A real game level** (the 3d-fps "Depot" map: ~170k triangles in two views, BatchedMesh, 127 WebP textures, HDR environment, shadows; 2 views at 640×360; see §8):
+
+| approach | wall | peak memory |
+|---|---|---|
+| the game's own Playwright screenshot harness in headless Chromium | 116 s | 4.9 GB PSS (12 processes) |
+| `dawn` (three WebGPURenderer, textures) | 19 s | 2.0 GB |
+| `hq` (textures, IBL, shadows) | 6.4–6.9 s | 735–745 MB |
+| `js` (textures, Gouraud) | 7.2 s (3.9 s without textures) | 722 MB (376 MB) |
+| `wasm` (Gouraud, untextured) | 2.8 s | 435 MB |
+
 So we have a ~10× faster, ~5× lighter screenshot path than Chromium for previews. The `hq` path is close to three's own PBR output, and three's real WebGPURenderer remains available via `dawn` for exactness and TSL.
 
 ## 1. Baseline: three.js in headless Chromium, the way agents do it today
@@ -84,6 +94,9 @@ Where the time goes (knots, WebGL, static): server 0.2 s, browser launch 0.1–0
   - Even with `create(['backend=null'])` (no driver compile at all), the first frame takes 0.55–0.95 s. That remaining time is three's node builder plus Tint.
   - dawn.node has no cross-process pipeline cache.
   - `compileAsync()` made things worse on r186.
+  - On a full game level (§8) the first frame takes ~12 s. Per call: `createRenderPipeline` ~90–110 ms for each of ~40 materials (lavapipe's NIR/LLVM work; the Mesa cache barely changes it, so it is not just codegen), the first render pass ~1.3 s (one-time driver setup), node building ~1 s, GC ~1.2 s.
+  - **Texture uploads were the other big cost.** For data textures three r186 flips rows on the GPU (two render passes per mip level) and builds mips with one pass per level: ~1,700 render passes and 3,500 texture views for 172 textures. bare-three now flips rows and box-filters the mip chain (in linear light for sRGB) on the CPU for images it decoded itself: first frame 14.6 → 12.4 s, same image (mean diff 0.44/255).
+  - SwiftShader is ~2.5× slower than lavapipe on that level (32.8 s vs 13.3 s first frame, one view), at about the same memory.
 - **Things that did nothing measurable:**
   - Dawn toggles `skip_validation` and `disable_robustness`;
   - `LP_NATIVE_VECTOR_WIDTH=128` (and **512 segfaults** on Mesa 25.2);
@@ -92,7 +105,8 @@ Where the time goes (knots, WebGL, static): server 0.2 s, browser launch 0.1–0
 - **Gotchas:**
   - `VK_ICD_FILENAMES` must be set in the **main thread** before Dawn loads. A worker thread's `process.env` is a copy the native Vulkan loader never sees: in a worker, Dawn silently finds no adapter, and three falls back to its WebGL2 backend, which then fails with `getSupportedExtensions` of null.
   - Dawn keeps the event loop alive, so call `process.exit` when done.
-  - Each Dawn device holds ~7 MB of native memory that is not freed when a worker thread ends. The daemon runs dawn jobs in short-lived child processes.
+  - Each Dawn device holds ~7 MB of native memory that is not freed when a worker thread ends, and a game level can hold ~2 GB until exit. The daemon runs dawn jobs in one child process, kept warm under limits (§6).
+  - Half-float vertex attributes (`Float16BufferAttribute`, common in compacted glTF) make three r186's WebGPU backend request the invalid vertex format `float16x3`. bare-three widens them to Float32 for every backend (the CPU backends read raw half bits before: white speckles on the depot's metal parts).
   - In r186, `renderer.init()` starts an internal frame loop that, through a rAF polyfill, resets `renderer.info` every tick, so triangle counts read as 0. Stop it (`renderer._animation.stop()`), or on r188 set `frameAutoUpdate = false`.
   - Render targets get no tone mapping or output colour-space transform (a three convention). An UnsignedByte target stores linear values, so encode to sRGB on readback.
   - lavapipe prints `maxDynamicUniformBuffersPerPipelineLayout artificially reduced` warnings; they are harmless.
@@ -241,7 +255,9 @@ Before this, each job used a new worker. The warm-up then cost ~220 ms of CPU pe
 
 **Other measurements:**
 - With the tower-defense game's own `.mts` scene, which imports game code through tsx, jobs take 300–350 ms; most of that is the scene's own code.
-- dawn jobs run one at a time in short-lived child processes. Daemon RSS stays at ~174 MB across dawn jobs, where it used to grow ~7 MB per job.
+- dawn jobs run one at a time in a child process, so the daemon's own RSS stays at ~125–175 MB. The child is now **kept warm**: three's program and pipeline caches and Dawn's device survive between jobs. A repeat dawn render of the hard scene drops from ~1.25 s to ~0.64 s, with identical output. The child is replaced after 12 jobs (`BARE_THREE_DAWN_REUSE`), above 1 GB RSS (`BARE_THREE_DAWN_RSS_MB`), after an error or a `fresh` job, and it exits after 60 s idle (`BARE_THREE_DAWN_IDLE`), so a big level never parks 2 GB on a shared box.
+- Gotcha found on the way: three's uniform struct layout for the first scene a renderer ever builds differs from later builds of the same materials (the order of `cameraWorldMatrix` in the render uniform group). A second render of the depot recompiled 27 of 62 programs; from the third render on, none.
+- Workers kept the undecoded image placeholders of old jobs alive (a leak with reuse); they are now dropped after every job.
 - Before the review fixes, 6 concurrent requests on pool 3 took 1.19 s.
 
 **Hardening from code review:**
@@ -286,3 +302,37 @@ Three reviewers read every file. Each finding was reproduced or traced before it
 - A SWAR Up filter.
 - `zlib.crc32`.
 - Deflate level 1 is about 2× faster than level 3, for ~7% bigger files.
+
+**Second round, after the review fixes** (two agents on the renderers, test suites `test/raster.test.mjs` (33 tests) and `test/hq.test.mjs` (18), each failing on the old code):
+
+- js/wasm: WebGPU depth convention everywhere, far-plane rejection, LessEqual; BackSide/DoubleSide normals and back colour; skinned/morphed normals; watertight top-left fill in f32; perspective-correct vertex colour; MirroredRepeat, `texture.matrix`, float textures; `polygonOffset`; per-draw light culling (SIMD pre-test in Rust); per-instance culling; BatchedMesh. wasm heap growth over 300 frames of new geometry: 22.9 MB → ~7 MB.
+- hq: instancing past 65,535; lines clipped against all six planes; env/background rotation for every Euler order; shadows honour layers, `drawRange`, alphaTest, [0,1] depth; AgX and Cineon; MeshDepthMaterial; Red/RG/half/Uint16 textures; 8-bit texture storage with an sRGB LUT and lazy mips; shadow-map reuse; front-to-back opaque order; BatchedMesh.
+- Timing at 512×384 (warm frames): wasm knots 18.8 → 16.1 ms, hard 13.4 → 9.2 ms; js hard 32.6 → 23.5 ms; hq ~1.2–1.5× faster on hard, ~2× on knots. Fidelity vs Dawn: hq features 2.36 → 2.26, hard 3.15 → 3.11; wasm features 7.74 → 7.79.
+
+**Compatibility fixes from rendering a real game (§8):** half-float attributes on every backend, LOD levels on the CPU backends (they drew every level), three's loaders on local files without a DOM (`FileLoader`, so `GLTFLoader` and `HDRLoader` work; `blob:` URLs for embedded glTF images), sharp loaded only when a texture is decoded, missing sharp → grey textures and a warning instead of a failed job.
+
+## 8. A real game: the 3d-fps "Depot" map
+
+`bench/scenes/external/fps-depot.mjs` builds a level of the 3d-fps game (a separate repo, three r186) with the game's own code: asset loader, physics, level builder and materials. It overrides only the game's GLB/texture loading with bare-three's Node loaders, and adds the game's HDR environment, sun with a 2048² shadow map, hemisphere light and fog. Two camera views at 640×360. The CPU rasterizers draw ~170k triangles for the two views; WebGPU counts 1.36M (shadow passes included, no per-object culling for the 2048² sun shadow), 37 BatchedMeshes with 288 instances, 127 WebP textures (2k), a DataArrayTexture detail layer and ~40 distinct materials. Some materials patch shaders with `onBeforeCompile`, which WebGPURenderer and all our backends ignore.
+
+**Baseline.** The game's own screenshot tool (Playwright + Chromium + vite, WebGPU on SwiftShader) took **115.8 s** and **4.9 GB PSS** across 12 processes for the same two views; 55.8 s of that is loading the level.
+
+**bare-three** (wall from spawn to exit, peak RSS; level build ~2.3–2.7 s of each):
+
+| backend | first frame | second view | wall | peak RSS | notes |
+|---|---|---|---|---|---|
+| wasm | 0.21–0.27 s | 57–87 ms | 2.8–3.3 s | 435 MB (410 without textures) | no textures, no sky (Gouraud, no IBL) |
+| js | 0.78 s | 0.27 s | 7.2 s (3.9 s without textures) | 722 MB (376 MB) | textures sampled nearest, no IBL |
+| hq | 1.3–1.6 s | 0.56–0.7 s | 6.4–6.9 s | 735–745 MB (418 MB) | IBL, shadows, BatchedMesh |
+| dawn | 12.4 s | 1.9 s | 19 s | 2.0 GB | three itself; ~10 s is pipeline compilation |
+
+![](img/depot-dawn.png)
+![](img/depot-hq.png)
+
+How we got there:
+
+- **Lazy, downscaled texture decoding** (`src/node-images.mjs`). Loaders return placeholders with the size read from the file header. Before rendering, only textures of visible materials are decoded, capped at `maxtex` (half the output size, rounded to a power of two). Eager full-size decoding of the 127 2k WebPs cost 1.1 GB of pixels and 5.2 s; lazy decoding cost ~100 MB and ~1.9 s (4 at a time through sharp).
+- **hq**: 8-bit texture storage instead of float (3.75 GB → 0.74 GB), BatchedMesh support (the batched buildings were missing), shadow-map reuse between views (117 ms → 0.5 ms), first frame 10.5 s → 1.3–1.6 s.
+- **js/wasm**: per-object overhead (1.4 s per frame) went into culling, multi-material ranges and lazy shading; wasm first frame 1.7 s → 0.2 s. wasm no longer loads sharp at all (578 → 435 MB).
+- **dawn**: Float16 vertex data fix (it crashed before), CPU flip and mip chain (14.6 → 12.4 s first frame), uploaded pixels freed right after upload, the warm daemon child for repeat shots. three **r188** did not change the first frame (18.5 s on that run vs 16 s on r186, within noise).
+

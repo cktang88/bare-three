@@ -9,9 +9,11 @@ second and well under 100 MB, with three's own WebGPURenderer (Dawn, exact, TSL)
 | `js` (Gouraud + textures) | 0.46 s | 0.47 s | 99–101 MB |
 | `hq` (deferred per-pixel PBR, IBL, shadows, transmission) | 1.2 s | 1.5 s | 105–133 MB |
 | `dawn` (three's WebGPURenderer on Dawn + lavapipe) | 0.53 s | 1.2 s | 254–368 MB |
-| any backend via the warm daemon (`bin/bare-three`) | ~0.2 s (wasm) | | daemon ~200 MB PSS for 3 workers |
+| any backend via the warm daemon (`bin/bare-three`) | ~0.1 s (wasm) | | daemon ~125–200 MB for 2 workers |
 
 Times are per-process wall time from spawn to exit, measured on a 4-vCPU Xeon with Node 22 at 768×432 per tile (the hard scene at 512×384). Under shared load the numbers move by ±30%.
+
+**A real game level** (the 3d-fps Depot map: BatchedMesh, 127 WebP textures, HDR, shadows; 2 views at 640×360): the game's own Chromium screenshot harness takes **116 s and 4.9 GB**. bare-three takes **2.8 s / 435 MB** (wasm), **6.5 s / 740 MB** (hq) or **19 s / 2 GB** (dawn, exact). Details in [REPORT §8](docs/REPORT.md#8-a-real-game-the-3d-fps-depot-map).
 
 - [docs/REPORT.md](docs/REPORT.md) covers everything we measured and tried.
 - [docs/FEATURES.md](docs/FEATURES.md) lists what each backend supports and how it differs from a real browser.
@@ -20,6 +22,11 @@ Times are per-process wall time from spawn to exit, measured on a 4-vCPU Xeon wi
 |---|---|
 | ![](docs/img/hard-dawn.png) | ![](docs/img/hard-hq.png) |
 | ![](docs/img/features-dawn.png) | ![](docs/img/features-hq.png) |
+| ![](docs/img/depot-dawn.png) | ![](docs/img/depot-hq.png) |
+
+| js (Gouraud + textures) | wasm (Gouraud, untextured) |
+|---|---|
+| ![](docs/img/depot-js.png) | ![](docs/img/depot-wasm.png) |
 
 ## Quick start
 
@@ -27,8 +34,8 @@ Times are per-process wall time from spawn to exit, measured on a 4-vCPU Xeon wi
 npm i three            # peer dependency, >= 0.170
 npm i webgpu           # optional: enables the exact `dawn` backend (needs a Vulkan driver, see below)
 
-# one shot, no daemon
-node bin/shot.mjs bench/scenes/hard.mjs out.png 512 384 --three=webgpu
+# one shot, no daemon (three is resolved from the scene's project, or --root=<project>)
+node bin/shot.mjs bench/scenes/hard.mjs out.png 512 384
 
 # many agents: the warm daemon (starts on first use, exits after 10 idle minutes)
 bin/bare-three bench/scenes/knots100k.mjs out.png 640 360 --orbit=4 --backend=wasm
@@ -65,9 +72,12 @@ export default async (THREE, TSL) => {
 };
 ```
 
-- `THREE` is `three/webgpu` by default in the daemon; pass `--three=core` for plain `three`.
+- `THREE` is `three/webgpu` by default; pass `--three=core` for plain `three`.
 - `TSL` is `three/tsl`, or null.
-- Imports inside the module resolve from the module's own location, so scenes can import game code.
+- Imports inside the module resolve from the module's own location, so scenes can import game code. `.ts`/`.mts` scenes work when the project has tsx.
+- three's loaders work without a DOM: `TextureLoader`, `GLTFLoader` (embedded and external images), `HDRLoader`, `OBJLoader`, … read local files. Relative URLs resolve against the caller's cwd, then the scene's folder. PNG is decoded built in; JPEG/WebP/AVIF need `sharp` in the scene's project (without it they render grey). Textures are decoded lazily, only when a visible material uses them, and downscaled to `maxtex`.
+- `options` in the returned object sets job defaults (`{ scene, camera, options: { w: 960, tm: 'aces' } }`).
+- A full game level as a scene module: [bench/scenes/external/fps-depot.mjs](bench/scenes/external/fps-depot.mjs).
 
 ## Options
 
@@ -86,6 +96,8 @@ Pass these as `--key=value` on both CLIs, or as JSON fields on `POST /render`.
 | `shadows` | 1 | `0` disables shadow maps in hq |
 | `points` | by flavour | `webgpu` (1 px, like WebGPU) or `webgl` (honours `PointsMaterial.size`) |
 | `keepAspect` | false | keep the camera's own aspect instead of fitting the tile |
+| `maxtex` | half the output size, rounded up to a power of two (256–2048) | largest texture side after decoding |
+| `fresh` | false | daemon: run this job in a fresh worker / dawn process |
 | `three` | `core` | which three entry to hand the scene: `core` or `webgpu` (`shot.mjs` only; the daemon takes `--three` at start and defaults to `webgpu`) |
 
 ## Which backend?
@@ -99,11 +111,15 @@ Pass these as `--key=value` on both CLIs, or as JSON fields on `POST /render`.
   - lines, points, sprites and helpers.
 
   Its mean error against WebGPURenderer is 1–3/255.
-- **`dawn`** is three itself. Use it for TSL node materials and custom shaders, for anything hq doesn't model, or when the pixels must match the browser exactly. It costs about 3× the memory and recompiles shaders in every new process.
+- **`dawn`** is three itself. Use it for TSL node materials and custom shaders, for anything hq doesn't model, or when the pixels must match the browser exactly. It costs 3× the memory or more (up to ~2 GB for a game level), and the first frame compiles every pipeline (~0.1 s per material on lavapipe). The daemon keeps one dawn process warm, so repeat shots reuse the compiled pipelines.
+
+See [docs/FEATURES.md](docs/FEATURES.md) for the full support matrix.
 
 ## The daemon
 
-`bin/bare-three` is a bash and curl client, so no Node process starts per shot. It talks HTTP over a unix socket (`$TMPDIR/bare-three-$UID.sock`) to `bin/daemon.mjs`. The daemon keeps a pool of pre-warmed worker threads with three, tsx and the wasm module already loaded. Each worker runs one job and is then replaced, so every job sees a fresh module graph and edited scene files never go stale.
+`bin/bare-three` is a bash and curl client, so no Node process starts per shot. It talks HTTP over a unix socket (`$TMPDIR/bare-three-$UID-<hash of the project root>.sock`, one daemon per project) to `bin/daemon.mjs`. The daemon keeps a pool of pre-warmed worker threads with three, tsx and the wasm module already loaded. A module resolve hook gives every job a fresh copy of the scene and the project's own source, so edited files never go stale, while three stays loaded. A worker is replaced after 25 jobs or when its heap grows past 400 MB.
+
+dawn jobs run one at a time in a separate child process, because Dawn's native memory only goes back at process exit. The child stays warm for repeat shots (three's pipeline cache survives) and is recycled after 12 jobs, above 1 GB RSS, or after 60 s idle.
 
 ```
 POST /render  {"scene":"a.mjs","out":"a.png","w":640,"h":360,"orbit":4,"cwd":"/where/paths/resolve"}
@@ -114,11 +130,15 @@ GET  /health      POST /shutdown
 | env / flag | default |
 |---|---|
 | `BARE_THREE_ROOT` / `--root` | `$PWD`: the project whose `three`, `tsx` and `webgpu` are used |
-| `BARE_THREE_POOL` / `--pool` | min(3, CPUs − 1) |
+| `BARE_THREE_POOL` / `--pool` | min(2, CPUs − 1) |
 | `BARE_THREE_THREE` / `--three` | `webgpu` |
 | `BARE_THREE_TSX` / `--tsx` | `1`: register tsx so `.ts`/`.mts` scenes work |
 | `BARE_THREE_IDLE` / `--idle` | 600 s |
 | `BARE_THREE_TIMEOUT` | 60000 ms per job |
+| `BARE_THREE_REUSE`, `BARE_THREE_HEAP_MB` | 25 jobs, 400 MB per worker |
+| `BARE_THREE_DAWN_REUSE`, `BARE_THREE_DAWN_RSS_MB`, `BARE_THREE_DAWN_IDLE` | 12 jobs, 1024 MB, 60 s for the dawn child |
+| `BARE_THREE_QUEUE` | 64 queued jobs, then 503 |
+| `BARE_THREE_MAX_MPX` | 64 megapixels per job (tiles × w × h × ss²) |
 | `BARE_THREE_SOCK` / `--sock`, `BARE_THREE_PORT` / `--port` | socket path, or a TCP port instead |
 
 ## The dawn backend and Vulkan on a CPU
@@ -126,8 +146,11 @@ GET  /health      POST /shutdown
 `dawn` runs three's real `WebGPURenderer` through Google's Dawn (npm `webgpu`) on Vulkan. Without a GPU it needs a CPU Vulkan driver. One is picked automatically on the main thread, in this order:
 
 1. `VK_ICD_FILENAMES`, if you set it. `BARE_THREE_VK=native` leaves the loader alone for a real GPU.
-2. Mesa **lavapipe** (`apt install mesa-vulkan-drivers`), with `LP_NUM_THREADS=2`. This is the recommended driver: about 2× faster than SwiftShader.
-3. **SwiftShader** from a Playwright or Chromium install (`/opt/pw-browsers`, `~/.cache/ms-playwright`).
+2. A newer lavapipe fetched by **`bin/get-mesa`** into `~/.cache/bare-three/mesa-<version>/` (Mesa 26.3 + LLVM 21 from the kisak PPA, no root needed, 162 MB): ~15–25% faster than Mesa 25.2.
+3. Mesa **lavapipe** from the system (`apt install mesa-vulkan-drivers`), with `LP_NUM_THREADS=2`. About 2× faster than SwiftShader.
+4. **SwiftShader** from a Playwright or Chromium install (`/opt/pw-browsers`, `~/.cache/ms-playwright`).
+
+Keep Mesa's shader cache (`~/.cache/mesa_shader_cache`): a cold cache makes first frames 2–3× slower. `BARE_THREE_DAWN_FLAGS` passes Dawn toggles.
 
 ## In the browser
 
@@ -143,7 +166,7 @@ const rgba = r.render(scene, camera);                 // Uint8ClampedArray, also
 fs.writeFileSync('a.png', encodePNG(rgba, 640, 360));
 ```
 
-To load textures in Node, use `decodePNG`, because three's `TextureLoader` needs a DOM. Put the result in a `THREE.DataTexture` with `colorSpace = SRGBColorSpace`.
+`runJob` installs the Node loaders for you. When you call a renderer directly, call `installNodeImages(THREE, { loadSharp })` from `src/node-images.mjs` first, then `await prepareImages(scene, { maxSize })` before rendering.
 
 ## Repo map
 
@@ -151,9 +174,10 @@ To load textures in Node, use `decodePNG`, because three's `TextureLoader` needs
 src/hq.mjs          deferred per-pixel renderer           src/texture.mjs  samplers, mips, IBL (SH9 + prefiltered)
 src/softrender.mjs  JS Gouraud rasterizer                  src/softwasm.mjs + rust/   WASM SIMD rasterizer
 src/dawn.mjs        three WebGPURenderer on Dawn           src/job.mjs      job runner (frames, orbit, sheet, ss)
+src/node-images.mjs three's loaders in Node, lazy decode   src/child.mjs    the daemon's dawn process
 bin/shot.mjs        one-shot CLI                           bin/daemon.mjs + src/worker.mjs + bin/bare-three
 bench/              scenes, gallery, Deno wgpu, measure.py test/            render tests against Dawn references
 ```
 
-- `npm test` compares hq, js and wasm against the Dawn references in `test/ref/`.
+- `npm test` compares hq, js and wasm against the Dawn references in `test/ref/`, and runs per-backend regression tests (`test/hq.test.mjs`, `test/raster.test.mjs`, `test/job.test.mjs`).
 - `npm run build:wasm` rebuilds the wasm (Rust with the `wasm32-unknown-unknown` target).
