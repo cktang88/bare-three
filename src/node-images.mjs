@@ -225,11 +225,46 @@ const stub2d = () => new Proxy({ canvas: null, createImageData: (w, h) => ({ dat
   getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }), measureText: (t) => ({ width: String(t).length * 6 }),
   createLinearGradient: () => ({ addColorStop() {} }), createRadialGradient: () => ({ addColorStop() {} }), createPattern: () => ({}) },
 { get: (o, k) => (k in o ? o[k] : () => {}), set: () => true });
+// napi's drawImage/createPattern only take its own Image/Canvas. Scenes also draw what our loaders return (lazy
+// placeholders, {data,width,height} images, stub canvases): convert those once, cached per source.
+const nativeOf = new WeakMap();
+let warnedDraw = false;
+function toNative(src) {
+  const m = canvasModule;
+  if (!src || typeof src !== 'object' || src instanceof m.Image || src.__bareThreeCanvas === true || (m.Canvas && src instanceof m.Canvas)) return src;
+  if (src.__bareThreeCanvas === 'stub') return null;
+  let n = nativeOf.get(src);
+  if (n !== undefined) return n;
+  n = null;
+  const lazy = src.__bareThree;
+  if (lazy) { // undecoded placeholder: decode synchronously from the file bytes, full size (its width/height)
+    const img = new m.Image(); img.src = Buffer.from(lazy.bytes.buffer, lazy.bytes.byteOffset, lazy.bytes.byteLength);
+    if (img.width) {
+      if (!lazy.flip) n = img;
+      else { n = m.createCanvas(img.width, img.height); const x = n.getContext('2d'); x.translate(0, img.height); x.scale(1, -1); x.drawImage(img, 0, 0); }
+    }
+  } else if (src.data && src.width && src.height && src.data.length === src.width * src.height * 4 && src.data.BYTES_PER_ELEMENT === 1) {
+    n = m.createCanvas(src.width, src.height);
+    const d = src.data instanceof Uint8ClampedArray ? src.data : new Uint8ClampedArray(src.data.buffer, src.data.byteOffset, src.data.length);
+    n.getContext('2d').putImageData(new m.ImageData(d, src.width, src.height), 0, 0);
+  }
+  if (!n && !warnedDraw) { warnedDraw = true; console.warn('[bare-three] canvas drawImage: unsupported image source, skipped'); }
+  nativeOf.set(src, n);
+  return n;
+}
+function patch2d(ctx) {
+  Object.defineProperty(ctx, '__bareThree', { value: true });
+  const draw = ctx.drawImage.bind(ctx), pattern = ctx.createPattern?.bind(ctx);
+  ctx.drawImage = (src, ...a) => { const n = toNative(src); if (n) draw(n, ...a); };
+  if (pattern) ctx.createPattern = (src, rep) => { const n = toNative(src); return n ? pattern(n, rep) : null; };
+}
 function makeCanvas(w = 300, h = 150) {
   const m = canvasModule;
   if (m?.createCanvas) {
     const c = m.createCanvas(w, h);
     c.style ??= {}; c.addEventListener ??= () => {}; c.removeEventListener ??= () => {};
+    const getContext = c.getContext.bind(c);
+    c.getContext = (type, o) => { const ctx = getContext(type, o); if (type === '2d' && ctx && !ctx.__bareThree) patch2d(ctx); return ctx; };
     Object.defineProperty(c, '__bareThreeCanvas', { value: true });
     return c;
   }
