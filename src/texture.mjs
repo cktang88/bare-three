@@ -2,53 +2,107 @@
 // built mip chain, sRGB decode, half/float data, and environment maps (equirect or cube) prefiltered for IBL.
 // Textures must carry pixel data the CPU can read: DataTexture-style `image.data`, or (for cube maps)
 // six such images. Browser-decoded <img>/ImageBitmap sources are not readable in Node; see decodePNG in png.mjs.
+//
+// Memory: 8-bit textures stay 8-bit. An RGBA8 image is sampled in place (no copy); other 8-bit layouts are packed
+// once to RGBA8. sRGB is decoded through a 256-entry table at sample time, and mip levels (RGBA8, filtered in
+// linear light) are built only when a lookup first needs them. Only half/float/16-bit data becomes Float32 RGBA.
+// Environment maps are reduced straight from the source to a 256-wide float equirect; no full-size copy is kept.
 
-const LIN = new Float32Array(256);
-for (let i = 0; i < 256; i++) { const v = i / 255; LIN[i] = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }
+const LIN = new Float32Array(256), UN8 = new Float32Array(256);
+for (let i = 0; i < 256; i++) { const v = i / 255; LIN[i] = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; UN8[i] = v; }
 export const SRGB_TO_LINEAR = LIN;
+// linear -> sRGB byte, for building sRGB mip levels
+const ENC_N = 4096, ENC = new Uint8Array(ENC_N + 1);
+for (let i = 0; i <= ENC_N; i++) { const v = i / ENC_N; ENC[i] = Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055)); }
 
-const REPEAT = 1000, CLAMP = 1001, MIRROR = 1002;
-const HALF = 1016, FLOAT = 1015, UNSIGNED_BYTE = 1009;
-const NEAREST = 1003, NEAREST_MIP_NEAREST = 1004, NEAREST_MIP_LINEAR = 1005, LINEAR = 1006, LINEAR_MIP_NEAREST = 1007, LINEAR_MIP_LINEAR = 1008;
+const REPEAT = 1000, MIRROR = 1002;
+const HALF = 1016;
+const ALPHA_FORMAT = 1021, RED_FORMAT = 1028, RED_INT_FORMAT = 1029, RG_FORMAT = 1030, RG_INT_FORMAT = 1031;
+const NEAREST = 1003, NEAREST_MIP_NEAREST = 1004, NEAREST_MIP_LINEAR = 1005, LINEAR_MIP_NEAREST = 1007, LINEAR_MIP_LINEAR = 1008;
 
-function halfToFloat(h) {
-  const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
-  if (e === 0) return s * 2 ** -14 * (f / 1024);
-  if (e === 31) return f ? NaN : s * Infinity;
-  return s * 2 ** (e - 15) * (1 + f / 1024);
-}
-
-/** Decode any readable image into linear Float32 RGBA. */
-function toLinearRGBA(img, tex) {
-  const w = img.width, h = img.height, src = img.data, n = w * h;
-  if (!src || !w || !h) return null;
-  const ch = Math.round(src.length / n);
-  const out = new Float32Array(n * 4);
-  const srgb = tex.colorSpace === 'srgb';
-  const isHalf = tex.type === HALF || src instanceof Uint16Array;
-  const isFloat = src instanceof Float32Array;
-  for (let i = 0; i < n; i++) {
-    for (let c = 0; c < 4; c++) {
-      let v;
-      if (c >= ch) v = c === 3 ? 1 : (ch === 1 ? out[i * 4] : 0); // grey -> rgb, missing alpha -> 1
-      else {
-        const raw = src[i * ch + c];
-        v = isFloat ? raw : isHalf ? halfToFloat(raw) : (srgb && c < 3 ? LIN[raw] : raw / 255);
-      }
-      out[i * 4 + c] = v;
-    }
-    if (ch === 2) { out[i * 4 + 3] = out[i * 4 + 1]; out[i * 4 + 1] = out[i * 4 + 2] = out[i * 4]; } // luminance-alpha
+let HALF_LUT = null; // 65536 half-float bit patterns -> float, built on first use
+function halfTable() {
+  if (HALF_LUT) return HALF_LUT;
+  HALF_LUT = new Float32Array(65536);
+  for (let h = 0; h < 65536; h++) {
+    const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+    HALF_LUT[h] = e === 0 ? s * 2 ** -14 * (f / 1024) : e === 31 ? (f ? NaN : s * Infinity) : s * 2 ** (e - 15) * (1 + f / 1024);
   }
-  return { w, h, data: out };
+  return HALF_LUT;
+}
+const srgbToLinear = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+const is8 = (a) => a instanceof Uint8Array || a instanceof Uint8ClampedArray;
+
+/**
+ * How a GPU would read the texels of `img`: channel count, where each stored channel goes (RedFormat ->
+ * (r, 0, 0, 1), RGFormat -> (r, g, 0, 1), AlphaFormat -> (0, 0, 0, a), RGB(A) as stored, untyped 1/2-channel data
+ * as luminance(-alpha)), and a reader `read(texel, out4)` writing linear RGBA. Data type: Float32Array as is,
+ * HalfFloatType from Uint16 bits, other integer arrays normalised (UnsignedShortType /65535, bytes /255 with sRGB
+ * decode when tagged sRGB).
+ */
+function layout(img, tex) {
+  const w = img.width, h = img.height, src = img.data, n = w * h, fmt = tex.format;
+  const red = fmt === RED_FORMAT || fmt === RED_INT_FORMAT, rg = fmt === RG_FORMAT || fmt === RG_INT_FORMAT, alphaOnly = fmt === ALPHA_FORMAT;
+  const ch = red || alphaOnly ? 1 : rg ? 2 : Math.max(1, Math.round(src.length / n));
+  const grey = !alphaOnly && !red && !rg && ch <= 2;
+  const srgb = tex.colorSpace === 'srgb';
+  const isFloat = src instanceof Float32Array || src instanceof Float64Array, isHalf = !isFloat && tex.type === HALF;
+  const norm = isFloat || isHalf ? 1 : is8(src) ? 255 : src instanceof Uint16Array ? 65535 : src instanceof Uint32Array ? 4294967295
+    : src instanceof Int8Array ? 127 : src instanceof Int16Array ? 32767 : src instanceof Int32Array ? 2147483647 : 255;
+  const HL = isHalf ? halfTable() : null, byte = is8(src);
+  const conv = (raw, colour) => (isFloat ? raw : isHalf ? HL[raw] : colour && srgb ? (byte ? LIN[raw] : srgbToLinear(raw / norm)) : Math.max(-1, raw / norm));
+  const read = (i, out) => {
+    const b = i * ch;
+    if (alphaOnly) { out[0] = out[1] = out[2] = 0; out[3] = conv(src[b], false); return; }
+    if (grey) { const l = conv(src[b], true); out[0] = out[1] = out[2] = l; out[3] = ch === 2 ? conv(src[b + 1], false) : 1; return; }
+    out[0] = conv(src[b], true); out[1] = ch > 1 ? conv(src[b + 1], true) : 0; out[2] = ch > 2 ? conv(src[b + 2], true) : 0; out[3] = ch > 3 ? conv(src[b + 3], false) : 1;
+  };
+  return { w, h, n, ch, srgb, byte, grey, alphaOnly, read };
 }
 
+/** Level 0: { w, h, data, u8, srgb }. RGBA8 sources are used in place; other 8-bit layouts packed; the rest Float32. */
+function baseLevel(img, tex) {
+  const w = img.width, h = img.height, src = img.data;
+  if (!src || !w || !h) return null;
+  const L = layout(img, tex);
+  if (L.byte) {
+    if (L.ch === 4 && !L.alphaOnly) return { w, h, data: src, u8: true, srgb: L.srgb };
+    const d = new Uint8Array(L.n * 4), ch = L.ch;
+    for (let i = 0; i < L.n; i++) {
+      const b = i * ch, o = i * 4;
+      if (L.alphaOnly) { d[o + 3] = src[b]; continue; }
+      if (L.grey) { d[o] = d[o + 1] = d[o + 2] = src[b]; d[o + 3] = ch === 2 ? src[b + 1] : 255; continue; }
+      d[o] = src[b]; d[o + 1] = ch > 1 ? src[b + 1] : 0; d[o + 2] = ch > 2 ? src[b + 2] : 0; d[o + 3] = 255;
+    }
+    return { w, h, data: d, u8: true, srgb: L.srgb };
+  }
+  const out = new Float32Array(L.n * 4), t = new Float32Array(4);
+  for (let i = 0; i < L.n; i++) { L.read(i, t); out[i * 4] = t[0]; out[i * 4 + 1] = t[1]; out[i * 4 + 2] = t[2]; out[i * 4 + 3] = t[3]; }
+  return { w, h, data: out, u8: false, srgb: false };
+}
+
+/** Half-size level of a float RGBA level (box filter). */
 function downsample(l) {
   const w = Math.max(1, l.w >> 1), h = Math.max(1, l.h >> 1), d = new Float32Array(w * h * 4), s = l.data;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const x0 = Math.min(l.w - 1, x * 2), x1 = Math.min(l.w - 1, x * 2 + 1), y0 = Math.min(l.h - 1, y * 2), y1 = Math.min(l.h - 1, y * 2 + 1);
     for (let c = 0; c < 4; c++) d[(y * w + x) * 4 + c] = 0.25 * (s[(y0 * l.w + x0) * 4 + c] + s[(y0 * l.w + x1) * 4 + c] + s[(y1 * l.w + x0) * 4 + c] + s[(y1 * l.w + x1) * 4 + c]);
   }
-  return { w, h, data: d };
+  return { w, h, data: d, u8: false, srgb: false };
+}
+/** Half-size level of an RGBA8 level, averaged in linear light (as GPU mip generation on sRGB formats). */
+function downsample8(l) {
+  const w = Math.max(1, l.w >> 1), h = Math.max(1, l.h >> 1), d = new Uint8Array(w * h * 4), s = l.data, lut = l.srgb ? LIN : UN8;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const x0 = Math.min(l.w - 1, x * 2), x1 = Math.min(l.w - 1, x * 2 + 1), y0 = Math.min(l.h - 1, y * 2), y1 = Math.min(l.h - 1, y * 2 + 1);
+    const a = (y0 * l.w + x0) * 4, b = (y0 * l.w + x1) * 4, c = (y1 * l.w + x0) * 4, e = (y1 * l.w + x1) * 4, o = (y * w + x) * 4;
+    for (let k = 0; k < 3; k++) {
+      const v = 0.25 * (lut[s[a + k]] + lut[s[b + k]] + lut[s[c + k]] + lut[s[e + k]]);
+      d[o + k] = l.srgb ? ENC[(v * ENC_N + 0.5) | 0] : (v * 255 + 0.5) | 0;
+    }
+    d[o + 3] = (s[a + 3] + s[b + 3] + s[c + 3] + s[e + 3] + 2) >> 2;
+  }
+  return { w, h, data: d, u8: true, srgb: l.srgb };
 }
 
 const cache = new WeakMap();
@@ -60,15 +114,11 @@ const cache = new WeakMap();
 export function getSampler(tex) {
   if (!tex) return null;
   const img = tex.image;
-  let c = cache.get(tex);
-  if (c && c.version === tex.version) return c.sampler;
-  if (!img || !img.data || !img.width) { cache.set(tex, { version: tex.version, sampler: null }); return null; }
-  const base = toLinearRGBA(img, tex);
-  const mipmapped = tex.generateMipmaps !== false && (tex.minFilter === LINEAR_MIP_LINEAR || tex.minFilter === LINEAR_MIP_NEAREST || tex.minFilter === NEAREST_MIP_LINEAR || tex.minFilter === NEAREST_MIP_NEAREST);
-  const levels = [base];
-  if (mipmapped) while (levels[levels.length - 1].w > 1 || levels[levels.length - 1].h > 1) levels.push(downsample(levels[levels.length - 1]));
-  const sampler = makeSampler(tex, levels);
-  cache.set(tex, { version: tex.version, sampler });
+  const c = cache.get(tex);
+  if (c && c.version === tex.version && c.img === img) return c.sampler;
+  const base = img && img.data && img.width ? baseLevel(img, tex) : null;
+  const sampler = base ? makeSampler(tex, base) : null;
+  cache.set(tex, { version: tex.version, img, sampler });
   return sampler;
 }
 
@@ -78,37 +128,51 @@ function wrap(i, n, mode) {
   return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
-function makeSampler(tex, levels) {
+function makeSampler(tex, base) {
   const ws = tex.wrapS, wt = tex.wrapT, flip = !!tex.flipY;
   const magNearest = tex.magFilter === NEAREST;
   const minNearest = tex.minFilter === NEAREST || tex.minFilter === NEAREST_MIP_NEAREST || tex.minFilter === NEAREST_MIP_LINEAR;
-  const trilinear = levels.length > 1 && (tex.minFilter === LINEAR_MIP_LINEAR || tex.minFilter === NEAREST_MIP_LINEAR);
-  const maxLod = levels.length - 1;
+  const mipmapped = tex.generateMipmaps !== false && (tex.minFilter === LINEAR_MIP_LINEAR || tex.minFilter === LINEAR_MIP_NEAREST || tex.minFilter === NEAREST_MIP_LINEAR || tex.minFilter === NEAREST_MIP_NEAREST);
+  const maxLod = mipmapped ? Math.floor(Math.log2(Math.max(base.w, base.h))) : 0;
+  const trilinear = maxLod > 0 && (tex.minFilter === LINEAR_MIP_LINEAR || tex.minFilter === NEAREST_MIP_LINEAR);
+  const levels = [base]; // mips are appended the first time a lookup needs them
+  const level = (l) => { while (levels.length <= l) { const p = levels[levels.length - 1]; levels.push(p.u8 ? downsample8(p) : downsample(p)); } return levels[l]; };
   const tmp = new Float32Array(4);
-  function fetchBilinear(L, u, v, nearest, out, o) {
+  function fetch(L, u, v, nearest, out, o) {
     const w = L.w, h = L.h, d = L.data;
     // three's convention: v=0 is the first row in memory unless flipY (images uploaded flipped)
     const fy = flip ? 1 - v : v;
     if (nearest) {
       const x = wrap(Math.floor(u * w), w, ws), y = wrap(Math.floor(fy * h), h, wt), i = (y * w + x) * 4;
-      out[o] = d[i]; out[o + 1] = d[i + 1]; out[o + 2] = d[i + 2]; out[o + 3] = d[i + 3]; return;
+      if (L.u8) { const lut = L.srgb ? LIN : UN8; out[o] = lut[d[i]]; out[o + 1] = lut[d[i + 1]]; out[o + 2] = lut[d[i + 2]]; out[o + 3] = UN8[d[i + 3]]; }
+      else { out[o] = d[i]; out[o + 1] = d[i + 1]; out[o + 2] = d[i + 2]; out[o + 3] = d[i + 3]; }
+      return;
     }
     const fx = u * w - 0.5, fyy = fy * h - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fyy), tx = fx - x0, ty = fyy - y0;
     const xa = wrap(x0, w, ws), xb = wrap(x0 + 1, w, ws), ya = wrap(y0, h, wt), yb = wrap(y0 + 1, h, wt);
     const i00 = (ya * w + xa) * 4, i10 = (ya * w + xb) * 4, i01 = (yb * w + xa) * 4, i11 = (yb * w + xb) * 4;
     const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+    if (L.u8) {
+      const lut = L.srgb ? LIN : UN8;
+      out[o] = lut[d[i00]] * w00 + lut[d[i10]] * w10 + lut[d[i01]] * w01 + lut[d[i11]] * w11;
+      out[o + 1] = lut[d[i00 + 1]] * w00 + lut[d[i10 + 1]] * w10 + lut[d[i01 + 1]] * w01 + lut[d[i11 + 1]] * w11;
+      out[o + 2] = lut[d[i00 + 2]] * w00 + lut[d[i10 + 2]] * w10 + lut[d[i01 + 2]] * w01 + lut[d[i11 + 2]] * w11;
+      out[o + 3] = UN8[d[i00 + 3]] * w00 + UN8[d[i10 + 3]] * w10 + UN8[d[i01 + 3]] * w01 + UN8[d[i11 + 3]] * w11;
+      return;
+    }
     for (let c = 0; c < 4; c++) out[o + c] = d[i00 + c] * w00 + d[i10 + c] * w10 + d[i01 + c] * w01 + d[i11 + c] * w11;
   }
   return {
-    width: levels[0].w, height: levels[0].h, levels: levels.length,
+    width: base.w, height: base.h,
+    get levels() { return levels.length; },
     /** lod = log2(texels per pixel) at level 0 */
     sample(u, v, lod, out, o = 0) {
-      if (!(lod > 0) || levels.length === 1) { fetchBilinear(levels[0], u, v, lod > 0 ? minNearest : magNearest, out, o); return; }
-      if (lod >= maxLod) { fetchBilinear(levels[maxLod], u, v, minNearest, out, o); return; }
+      if (!(lod > 0) || maxLod === 0) { fetch(base, u, v, lod > 0 ? minNearest : magNearest, out, o); return; }
+      if (lod >= maxLod) { fetch(level(maxLod), u, v, minNearest, out, o); return; }
       const l0 = Math.floor(lod), f = lod - l0;
-      if (!trilinear || f < 0.02) { fetchBilinear(levels[f > 0.5 && !trilinear ? l0 + 1 : l0], u, v, minNearest, out, o); return; }
-      fetchBilinear(levels[l0], u, v, minNearest, out, o);
-      fetchBilinear(levels[l0 + 1], u, v, minNearest, tmp, 0);
+      if (!trilinear || f < 0.02) { fetch(level(f > 0.5 && !trilinear ? l0 + 1 : l0), u, v, minNearest, out, o); return; }
+      fetch(level(l0), u, v, minNearest, out, o);
+      fetch(level(l0 + 1), u, v, minNearest, tmp, 0);
       for (let c = 0; c < 4; c++) out[o + c] += (tmp[c] - out[o + c]) * f;
     },
   };
@@ -121,29 +185,55 @@ export function uvTransform(tex) {
 }
 
 // ---- environment maps -------------------------------------------------------------------------------------
-// Normalised to a float equirect, then: SH9 irradiance for diffuse IBL and a roughness-indexed prefiltered stack
-// (equirect mips, each blurred) for specular IBL. three uses PMREM (GGX-filtered cube UV atlas); this is a cheaper
-// approximation that matches it closely for smooth-to-mid roughness. Direction convention follows three's
-// equirectUV(): u = atan2(z, x)/2π + 0.5, v = asin(y)/π + 0.5.
+// Reduced to a float equirect of at most 256x128, then: SH9 irradiance for diffuse IBL and a roughness-indexed
+// prefiltered stack (equirect mips, each blurred) for specular IBL. three uses PMREM (GGX-filtered cube UV
+// atlas); this is a cheaper approximation that matches it closely for smooth-to-mid roughness. Direction
+// convention follows three's equirectUV(): u = atan2(z, x)/2π + 0.5, v = asin(y)/π + 0.5.
 
+const ENV_W = 256;
 const envCache = new WeakMap();
+
+/** Box-filter an equirect source straight down to at most ENV_W wide (float RGBA), flipping rows when flipY. */
+function equirectBase(tex) {
+  const img = tex.image; if (!img?.data || !img.width || !img.height) return null;
+  const L = layout(img, tex), sw = img.width, sh = img.height;
+  const w = Math.min(ENV_W, sw), h = Math.max(1, Math.round(sh * w / sw)), d = new Float32Array(w * h * 4), t = new Float32Array(4);
+  // WebGPU flips buffer uploads when flipY (HDRLoader sets it): v = 1 (up) then samples the first stored row
+  const flip = !!tex.flipY;
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.floor(y * sh / h), y1 = Math.max(y0 + 1, Math.floor((y + 1) * sh / h)), oy = flip ? h - 1 - y : y;
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.floor(x * sw / w), x1 = Math.max(x0 + 1, Math.floor((x + 1) * sw / w));
+      let r = 0, g = 0, b = 0;
+      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { L.read(yy * sw + xx, t); r += t[0]; g += t[1]; b += t[2]; }
+      const k = 1 / ((y1 - y0) * (x1 - x0)), o = (oy * w + x) * 4;
+      d[o] = r * k; d[o + 1] = g * k; d[o + 2] = b * k; d[o + 3] = 1;
+    }
+  }
+  return { w, h, data: d };
+}
 
 function cubeToEquirect(tex) {
   const faces = tex.image; if (!faces || faces.length !== 6 || !faces[0]?.data) return null;
-  const F = faces.map((f) => toLinearRGBA(f, tex));
-  const W = Math.min(512, F[0].w * 4), H = W / 2, d = new Float32Array(W * H * 4);
+  const F = faces.map((f) => layout(f, tex)), t = new Float32Array(4);
+  const W = Math.min(ENV_W, F[0].w * 4), H = W / 2, d = new Float32Array(W * H * 4);
+  // 2x2 samples per output texel
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-    const phi = ((x + 0.5) / W - 0.5) * 2 * Math.PI, th = ((y + 0.5) / H - 0.5) * Math.PI;
-    const dx = Math.cos(th) * Math.cos(phi), dy = Math.sin(th), dz = Math.cos(th) * Math.sin(phi);
-    const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
-    let f, u, v;
-    // three's CubeTexture faces: px nx py ny pz nz, with the x axis flipped (flipEnvMap = -1)
-    const X = -dx;
-    if (ax >= ay && ax >= az) { f = X > 0 ? 0 : 1; u = X > 0 ? -dz / ax : dz / ax; v = -dy / ax; }
-    else if (ay >= az) { f = dy > 0 ? 2 : 3; u = X / ay; v = dy > 0 ? dz / ay : -dz / ay; }
-    else { f = dz > 0 ? 4 : 5; u = dz > 0 ? X / az : -X / az; v = -dy / az; }
-    const L = F[f], px = Math.min(L.w - 1, Math.floor((u * 0.5 + 0.5) * L.w)), py = Math.min(L.h - 1, Math.floor((v * 0.5 + 0.5) * L.h)), i = (py * L.w + px) * 4, o = (y * W + x) * 4;
-    d[o] = L.data[i]; d[o + 1] = L.data[i + 1]; d[o + 2] = L.data[i + 2]; d[o + 3] = 1;
+    let r = 0, g = 0, b = 0;
+    for (let s = 0; s < 4; s++) {
+      const phi = ((x + 0.25 + (s & 1) * 0.5) / W - 0.5) * 2 * Math.PI, th = ((y + 0.25 + (s >> 1) * 0.5) / H - 0.5) * Math.PI;
+      const dx = Math.cos(th) * Math.cos(phi), dy = Math.sin(th), dz = Math.cos(th) * Math.sin(phi);
+      const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+      let f, u, v;
+      // three's CubeTexture faces: px nx py ny pz nz, with the x axis flipped (flipEnvMap = -1)
+      const X = -dx;
+      if (ax >= ay && ax >= az) { f = X > 0 ? 0 : 1; u = X > 0 ? -dz / ax : dz / ax; v = -dy / ax; }
+      else if (ay >= az) { f = dy > 0 ? 2 : 3; u = X / ay; v = dy > 0 ? dz / ay : -dz / ay; }
+      else { f = dz > 0 ? 4 : 5; u = dz > 0 ? X / az : -X / az; v = -dy / az; }
+      const L = F[f], px = Math.min(L.w - 1, Math.floor((u * 0.5 + 0.5) * L.w)), py = Math.min(L.h - 1, Math.floor((v * 0.5 + 0.5) * L.h));
+      L.read(py * L.w + px, t); r += t[0]; g += t[1]; b += t[2];
+    }
+    const o = (y * W + x) * 4; d[o] = r / 4; d[o + 1] = g / 4; d[o + 2] = b / 4; d[o + 3] = 1;
   }
   return { w: W, h: H, data: d };
 }
@@ -172,19 +262,14 @@ function blurEquirect(L, radiusTexels) {
   return { w, h, data: src };
 }
 
-/** Environment (equirect or cube texture) -> { sh: Float32Array(27), radiance(dir, roughness, out), background(dir, blur, out) } */
+/** Environment (equirect or cube texture) -> { sh: Float64Array(27), irradiance(n, out), radiance(dir, roughness, out) } */
 export function getEnvironment(tex) {
   if (!tex) return null;
   const c = envCache.get(tex);
-  if (c && c.version === tex.version) return c.env;
-  let base = null;
-  if (tex.isCubeTexture) base = cubeToEquirect(tex);
-  else if (tex.image?.data) base = toLinearRGBA(tex.image, tex);
-  if (!base) { envCache.set(tex, { version: tex.version, env: null }); return null; }
-  // working size 256x128; specular stack levels at roughness 0, .2, .4, .6, .8, 1
-  let L = base;
-  while (L.w > 256) L = downsample(L);
-  const flipV = false;
+  if (c && c.version === tex.version && c.img === tex.image) return c.env;
+  const L = tex.isCubeTexture ? cubeToEquirect(tex) : equirectBase(tex);
+  if (!L) { envCache.set(tex, { version: tex.version, img: tex.image, env: null }); return null; }
+  // specular stack levels at roughness 0, .2, .4, .6, .8, 1
   const ROUGH = [0, 0.2, 0.4, 0.6, 0.8, 1];
   const stack = [];
   let cur = L;
@@ -200,13 +285,13 @@ export function getEnvironment(tex) {
     stack.push(cur);
   }
   // SH9 irradiance (Ramamoorthi & Hanrahan) from the base level
-  const sh = new Float64Array(27);
+  const sh = new Float64Array(27), b = new Float64Array(9);
   { const { w, h, data } = L;
     for (let y = 0; y < h; y++) {
       const th = ((y + 0.5) / h - 0.5) * Math.PI, dOmega = (2 * Math.PI / w) * (Math.PI / h) * Math.cos(th);
       for (let x = 0; x < w; x++) {
-        const [dx, dy, dz] = dirFromEquirect((x + 0.5) / w, (y + 0.5) / h);
-        const b = [0.282095, 0.488603 * dy, 0.488603 * dz, 0.488603 * dx, 1.092548 * dx * dy, 1.092548 * dy * dz, 0.315392 * (3 * dz * dz - 1), 1.092548 * dx * dz, 0.546274 * (dx * dx - dy * dy)];
+        const phi = ((x + 0.5) / w - 0.5) * 2 * Math.PI, dx = Math.cos(th) * Math.cos(phi), dy = Math.sin(th), dz = Math.cos(th) * Math.sin(phi);
+        b[0] = 0.282095; b[1] = 0.488603 * dy; b[2] = 0.488603 * dz; b[3] = 0.488603 * dx; b[4] = 1.092548 * dx * dy; b[5] = 1.092548 * dy * dz; b[6] = 0.315392 * (3 * dz * dz - 1); b[7] = 1.092548 * dx * dz; b[8] = 0.546274 * (dx * dx - dy * dy);
         const i = (y * w + x) * 4;
         for (let k = 0; k < 9; k++) for (let ch = 0; ch < 3; ch++) sh[k * 3 + ch] += data[i + ch] * b[k] * dOmega;
       }
@@ -215,12 +300,16 @@ export function getEnvironment(tex) {
   const A = [Math.PI, 2 * Math.PI / 3, 2 * Math.PI / 3, 2 * Math.PI / 3, Math.PI / 4, Math.PI / 4, Math.PI / 4, Math.PI / 4, Math.PI / 4];
   for (let k = 0; k < 9; k++) for (let ch = 0; ch < 3; ch++) sh[k * 3 + ch] *= A[k];
   const tmp = new Float32Array(4);
-  const look = (lvl, dx, dy, dz, out) => {
-    const u = Math.atan2(dz, dx) / (2 * Math.PI) + 0.5, v = Math.asin(Math.max(-1, Math.min(1, dy))) / Math.PI + 0.5;
+  // bilinear lookup at equirect (u, v); u wraps, v clamps
+  const look = (lvl, u, v, out) => {
     const { w, h, data } = lvl;
-    const fx = u * w - 0.5, fy = (flipV ? 1 - v : v) * h - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
+    const fx = u * w - 0.5, fy = v * h - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
     const xa = ((x0 % w) + w) % w, xb = ((x0 + 1) % w + w) % w, ya = Math.max(0, Math.min(h - 1, y0)), yb = Math.max(0, Math.min(h - 1, y0 + 1));
-    for (let c = 0; c < 3; c++) out[c] = (data[(ya * w + xa) * 4 + c] * (1 - tx) + data[(ya * w + xb) * 4 + c] * tx) * (1 - ty) + (data[(yb * w + xa) * 4 + c] * (1 - tx) + data[(yb * w + xb) * 4 + c] * tx) * ty;
+    const i00 = (ya * w + xa) * 4, i10 = (ya * w + xb) * 4, i01 = (yb * w + xa) * 4, i11 = (yb * w + xb) * 4;
+    const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+    out[0] = data[i00] * w00 + data[i10] * w10 + data[i01] * w01 + data[i11] * w11;
+    out[1] = data[i00 + 1] * w00 + data[i10 + 1] * w10 + data[i01 + 1] * w01 + data[i11 + 1] * w11;
+    out[2] = data[i00 + 2] * w00 + data[i10 + 2] * w10 + data[i01 + 2] * w01 + data[i11 + 2] * w11;
   };
   const env = {
     sh,
@@ -235,15 +324,14 @@ export function getEnvironment(tex) {
     /** prefiltered radiance along dir for a GGX roughness */
     radiance(dx, dy, dz, rough, out) {
       const f = Math.max(0, Math.min(1, rough)) * (ROUGH.length - 1), i = Math.floor(f), t = f - i;
-      look(stack[i], dx, dy, dz, out);
-      if (t > 0.01 && i + 1 < stack.length) { look(stack[i + 1], dx, dy, dz, tmp); for (let c = 0; c < 3; c++) out[c] += (tmp[c] - out[c]) * t; }
+      // three's equirectUV, computed once for both stack levels
+      const u = Math.atan2(dz, dx) * INV_2PI + 0.5, v = Math.asin(dy < -1 ? -1 : dy > 1 ? 1 : dy) * INV_PI + 0.5;
+      look(stack[i], u, v, out);
+      if (t > 0.01 && i + 1 < stack.length) { look(stack[i + 1], u, v, tmp); out[0] += (tmp[0] - out[0]) * t; out[1] += (tmp[1] - out[1]) * t; out[2] += (tmp[2] - out[2]) * t; }
     },
   };
-  envCache.set(tex, { version: tex.version, env });
+  envCache.set(tex, { version: tex.version, img: tex.image, env });
   return env;
 }
 
-function dirFromEquirect(u, v) {
-  const phi = (u - 0.5) * 2 * Math.PI, th = (v - 0.5) * Math.PI;
-  return [Math.cos(th) * Math.cos(phi), Math.sin(th), Math.cos(th) * Math.sin(phi)];
-}
+const INV_PI = 1 / Math.PI, INV_2PI = 1 / (2 * Math.PI);
