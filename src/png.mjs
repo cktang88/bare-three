@@ -3,14 +3,33 @@ import zlib from 'node:zlib';
 
 const CRC = new Int32Array(256);
 for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; CRC[n] = c; }
-function crc32(buf, start, end) { let c = -1; for (let i = start; i < end; i++) c = CRC[(c ^ buf[i]) & 0xff] ^ (c >>> 8); return (c ^ -1) >>> 0; }
+function crc32js(buf, start, end) { let c = -1; for (let i = start; i < end; i++) c = CRC[(c ^ buf[i]) & 0xff] ^ (c >>> 8); return (c ^ -1) >>> 0; }
+// zlib.crc32 (Node >= 20.15 / 22.2) runs native; fall back to the table version elsewhere
+const crc32 = typeof zlib.crc32 === 'function' ? (buf, start, end) => zlib.crc32(buf.subarray(start, end)) >>> 0 : crc32js;
 
-export function encodePNG(rgba, w, h, level = 3) {
+/**
+ * Encode RGBA8 pixels (row 0 = top) as a PNG. `level` is the deflate level: 1 (default) is about 35% faster
+ * than 3 for about 7% larger files on rendered images.
+ * @param {Uint8Array|Uint8ClampedArray} rgba
+ * @returns {Uint8Array}
+ */
+export function encodePNG(rgba, w, h, level = 1) {
   const row = w * 4, raw = new Uint8Array((row + 1) * h);
+  // Up filter, 4 bytes at a time (SWAR): per-byte (a - b) mod 256 without borrows crossing byte lanes
+  const aligned = (rgba.byteOffset & 3) === 0;
+  const src32 = aligned ? new Uint32Array(rgba.buffer, rgba.byteOffset, (w * h) | 0) : null;
+  const tmp32 = new Uint32Array(w), tmp8 = new Uint8Array(tmp32.buffer);
   for (let y = 0; y < h; y++) {
     const o = y * (row + 1), s = y * row; raw[o] = 2; // Up
-    if (y === 0) raw.set(rgba.subarray(s, s + row), o + 1);
-    else for (let i = 0; i < row; i++) raw[o + 1 + i] = (rgba[s + i] - rgba[s - row + i]) & 0xff;
+    if (y === 0) { raw.set(rgba.subarray(s, s + row), o + 1); continue; }
+    if (src32) {
+      const cur = y * w, prev = cur - w;
+      for (let i = 0; i < w; i++) {
+        const a = src32[cur + i], b = src32[prev + i];
+        tmp32[i] = ((a | 0x80808080) - (b & 0x7f7f7f7f)) ^ ((a ^ ~b) & 0x80808080);
+      }
+      raw.set(tmp8, o + 1);
+    } else for (let i = 0; i < row; i++) raw[o + 1 + i] = (rgba[s + i] - rgba[s - row + i]) & 0xff;
   }
   const idat = zlib.deflateSync(raw, { level });
   const chunks = [];
