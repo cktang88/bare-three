@@ -1,11 +1,12 @@
 {
   "name": "bare-three",
   "version": "0.1.0",
-  "description": "Headless three.js on the CPU: a small rasterizer for the three scene graph (JS + Rust/WASM SIMD), plus a warm render daemon for many agents.",
+  "description": "Headless three.js for agents on CPU-only machines: a warm render daemon plus four backends (WASM SIMD and JS rasterizers, a deferred per-pixel PBR renderer, and three's real WebGPURenderer on Dawn).",
   "type": "module",
   "license": "MIT",
   "bin": {
-    "bare-three": "bin/bare-three"
+    "bare-three": "bin/bare-three",
+    "bare-three-shot": "bin/shot.mjs"
   },
   "exports": {
     ".": "./src/index.mjs",
@@ -19,7 +20,8 @@
     "daemon": "node bin/daemon.mjs",
     "build:wasm": "cd rust && cargo build --release && cp target/wasm32-unknown-unknown/release/softraster.wasm ../src/",
     "test": "node --test test/*.test.mjs",
-    "bench": "node bench/run.mjs"
+    "bench": "node bench/gallery.mjs",
+    "get-mesa": "bin/get-mesa"
   },
   "peerDependencies": {
     "three": ">=0.170.0"
@@ -29,5 +31,8 @@
     "tsx": "^4.23.16",
     "vite": "^8.4.5",
     "webgpu": "^0.6.2"
+  },
+  "engines": {
+    "node": ">=22.15"
   }
 }
