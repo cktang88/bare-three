@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Fetch a newer Mesa lavapipe (CPU Vulkan driver) for the dawn backend into a user cache, without root and
+# without touching the system's Mesa. Ubuntu 24.04 ships Mesa 25.2; the kisak-mesa PPA has 26.3 with LLVM 21,
+# which measured ~10% faster first frames and ~25% faster steady frames here. bare-three's pickIcd() prefers the
+# newest driver found in the cache dir.
+#
+#   bin/get-mesa            # -> ${XDG_CACHE_HOME:-~/.cache}/bare-three/mesa-<version>/icd.json
+#
+# Needs: curl, dpkg-deb (any Debian/Ubuntu), patchelf (from PATH, or fetched from PyPI into a temp venv).
+set -euo pipefail
+PPA=https://ppa.launchpadcontent.net/kisak/kisak-mesa/ubuntu
+UB=http://archive.ubuntu.com/ubuntu
+DIST=${BARE_THREE_MESA_DIST:-noble}
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/bare-three"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+
+pkgs() { curl -fsS "$1/dists/$DIST/$2/binary-amd64/Packages.gz" | gunzip; }
+pick() { awk -v want="$1" '/^Package: /{p=($2==want)} p&&/^Version: /{v=$2} p&&/^Filename: /{print v" "$2; p=0}' | sort -V | tail -1; }
+
+PPA_IDX="$(pkgs "$PPA" main)"
+read -r VER MESA_DEB < <(printf '%s\n' "$PPA_IDX" | pick mesa-vulkan-drivers)
+DEST="$CACHE/mesa-${VER%%~*}"
+if [ -f "$DEST/icd.json" ]; then echo "already installed: $DEST/icd.json"; exit 0; fi
+echo "mesa-vulkan-drivers $VER"
+LLVM=$(printf '%s\n' "$PPA_IDX" | awk '/^Package: libllvm[0-9]+$/{print $2}' | sort -V | tail -1)
+debs=("$PPA/$MESA_DEB" "$PPA/$(printf '%s\n' "$PPA_IDX" | pick "$LLVM" | cut -d' ' -f2)" "$PPA/$(printf '%s\n' "$PPA_IDX" | pick libdrm2 | cut -d' ' -f2)")
+UB_IDX="$(pkgs "$UB" main; pkgs "$UB" universe)"
+for p in libdisplay-info1 libz3-4; do debs+=("$UB/$(printf '%s\n' "$UB_IDX" | pick $p | cut -d' ' -f2)"); done
+
+mkdir -p "$TMP/root"
+for u in "${debs[@]}"; do echo "  $(basename "$u")"; curl -fsS -o "$TMP/p.deb" "$u"; dpkg-deb -x "$TMP/p.deb" "$TMP/root"; done
+
+PE=$(command -v patchelf || true)
+if [ -z "$PE" ]; then python3 -m venv "$TMP/venv" >/dev/null && "$TMP/venv/bin/pip" install -q patchelf && PE="$TMP/venv/bin/patchelf"; fi
+
+mkdir -p "$DEST"
+LIB="$TMP/root/usr/lib/x86_64-linux-gnu"
+cp -a "$LIB"/libvulkan_lvp.so "$LIB"/libLLVM*.so* "$LIB"/libdrm.so* "$LIB"/libdisplay-info.so* "$LIB"/libz3.so* "$DEST/"
+# find the bundled libraries next to the driver without LD_LIBRARY_PATH
+for f in "$DEST"/*.so*; do [ -L "$f" ] || "$PE" --set-rpath '$ORIGIN' "$f"; done
+sed "s#\"libvulkan_lvp.so\"#\"$DEST/libvulkan_lvp.so\"#" "$TMP"/root/usr/share/vulkan/icd.d/lvp_icd*.json > "$DEST/icd.json"
+missing=$(ldd "$DEST/libvulkan_lvp.so" | grep -c 'not found' || true)
+[ "$missing" = 0 ] || { ldd "$DEST/libvulkan_lvp.so" | grep 'not found' >&2; echo "unresolved libraries, see above" >&2; exit 1; }
+echo "installed: $DEST/icd.json ($(du -sh "$DEST" | cut -f1))"

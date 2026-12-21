@@ -13,6 +13,13 @@ export function pickIcd() {
   if (process.env.BARE_THREE_VK === 'native') return; // let the Vulkan loader find a real GPU driver
   // Prefer Mesa lavapipe (apt install mesa-vulkan-drivers): ~1.8x faster wall and ~2.6x less CPU than SwiftShader
   // on our benches. Fall back to the SwiftShader ICD that ships with Chromium/Playwright.
+  // a newer lavapipe fetched by bin/get-mesa into the user cache wins over the system one
+  const cache = path.join(process.env.XDG_CACHE_HOME || path.join(process.env.HOME || '/tmp', '.cache'), 'bare-three');
+  const mine = fs.existsSync(cache) ? fs.readdirSync(cache).filter((d) => /^mesa-[\d.]+$/.test(d) && fs.existsSync(path.join(cache, d, 'icd.json'))) : [];
+  if (mine.length) {
+    mine.sort((a, b) => a.slice(5).localeCompare(b.slice(5), undefined, { numeric: true }));
+    process.env.VK_ICD_FILENAMES = path.join(cache, mine.at(-1), 'icd.json'); process.env.LP_NUM_THREADS ??= '2'; return;
+  }
   for (const d of ['/usr/share/vulkan/icd.d', '/etc/vulkan/icd.d']) {
     const f = fs.existsSync(d) && fs.readdirSync(d).find((x) => /^lvp_icd\..*json$/.test(x));
     if (f) { process.env.VK_ICD_FILENAMES = path.join(d, f); process.env.LP_NUM_THREADS ??= '2'; return; }
