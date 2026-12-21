@@ -139,7 +139,8 @@ GET  /health      POST /shutdown
 | `BARE_THREE_DAWN_REUSE`, `BARE_THREE_DAWN_RSS_MB`, `BARE_THREE_DAWN_IDLE` | 12 jobs, 1024 MB, 60 s for the dawn child |
 | `BARE_THREE_QUEUE` | 64 queued jobs, then 503 |
 | `BARE_THREE_MAX_MPX` | 64 megapixels per job (tiles × w × h × ss²) |
-| `BARE_THREE_CULL_LIGHTS` | 16: dawn hides ranged point/spot lights outside the view only above this many lights |
+| `BARE_THREE_CULL_LIGHTS` | 16: above this many lights, dawn switches to three's `DynamicLighting` (patched, see FEATURES) and hides ranged point/spot lights outside the view |
+| `BARE_THREE_DYN_LIGHTS` | `auto`: `0` never uses `DynamicLighting`, `1` always does |
 | `BARE_THREE_SOCK` / `--sock`, `BARE_THREE_PORT` / `--port` | socket path, or a TCP port instead |
 
 ## The dawn backend and Vulkan on a CPU
