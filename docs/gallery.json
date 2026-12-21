@@ -4,20 +4,20 @@
     "height": 432,
     "tiles": 3,
     "backend": "dawn",
-    "triangles": 0,
+    "triangles": 192002,
     "ms": {
-      "load": 12,
+      "load": 21,
       "frames": [
-        155.1,
-        48.4,
-        47.2
+        238.7,
+        57.9,
+        57.8
       ],
-      "png": 44,
-      "total": 392
+      "png": 42,
+      "total": 489
     },
-    "rssMB": 254,
-    "wallS": 0.53,
-    "cpuS": 0.81,
+    "rssMB": 234,
+    "wallS": 0.69,
+    "cpuS": 0.98,
     "vulkan": "lavapipe"
   },
   "knots100k/hq": {
@@ -25,20 +25,20 @@
     "height": 432,
     "tiles": 3,
     "backend": "hq",
-    "triangles": 94491,
+    "triangles": 87235,
     "ms": {
-      "load": 22,
+      "load": 16,
       "frames": [
-        378,
-        288.8,
-        228.1
+        439.1,
+        327,
+        280.5
       ],
-      "png": 36,
-      "total": 1007
+      "png": 35,
+      "total": 1103
     },
-    "rssMB": 105,
-    "wallS": 1.17,
-    "cpuS": 1.4
+    "rssMB": 111,
+    "wallS": 1.26,
+    "cpuS": 1.47
   },
   "knots100k/js": {
     "width": 2304,
@@ -85,18 +85,18 @@
     "height": 432,
     "tiles": 1,
     "backend": "dawn",
-    "triangles": 0,
+    "triangles": 21456,
     "ms": {
-      "load": 23,
+      "load": 33,
       "frames": [
-        1174.8
+        1021.5
       ],
-      "png": 15,
-      "total": 1266
+      "png": 11,
+      "total": 1120
     },
-    "rssMB": 368,
-    "wallS": 1.43,
-    "cpuS": 2,
+    "rssMB": 336,
+    "wallS": 1.27,
+    "cpuS": 1.78,
     "vulkan": "lavapipe"
   },
   "features/hq": {
@@ -104,18 +104,18 @@
     "height": 432,
     "tiles": 1,
     "backend": "hq",
-    "triangles": 5186,
+    "triangles": 5055,
     "ms": {
-      "load": 26,
+      "load": 33,
       "frames": [
-        571.8
+        616.7
       ],
       "png": 14,
-      "total": 623
+      "total": 668
     },
-    "rssMB": 116,
-    "wallS": 0.75,
-    "cpuS": 1.28
+    "rssMB": 118,
+    "wallS": 0.79,
+    "cpuS": 1.23
   },
   "features/js": {
     "width": 768,
@@ -158,20 +158,20 @@
     "height": 384,
     "tiles": 3,
     "backend": "dawn",
-    "triangles": 0,
+    "triangles": 156598,
     "ms": {
-      "load": 72,
+      "load": 96,
       "frames": [
-        743,
-        60.3,
-        71.3
+        1451.6,
+        165.7,
+        52.4
       ],
-      "png": 58,
-      "total": 1086
+      "png": 40,
+      "total": 1859
     },
-    "rssMB": 338,
-    "wallS": 1.23,
-    "cpuS": 2.05,
+    "rssMB": 341,
+    "wallS": 2.02,
+    "cpuS": 3.16,
     "vulkan": "lavapipe"
   },
   "hard/hq": {
@@ -179,20 +179,20 @@
     "height": 384,
     "tiles": 3,
     "backend": "hq",
-    "triangles": 37024,
+    "triangles": 32956,
     "ms": {
-      "load": 66,
+      "load": 92,
       "frames": [
-        600,
-        320.2,
-        341.2
+        730.2,
+        380.9,
+        362.5
       ],
-      "png": 54,
-      "total": 1424
+      "png": 40,
+      "total": 1611
     },
-    "rssMB": 133,
-    "wallS": 1.54,
-    "cpuS": 2.12
+    "rssMB": 127,
+    "wallS": 1.76,
+    "cpuS": 2.34
   },
   "hard/js": {
     "width": 1536,

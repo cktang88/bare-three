@@ -8,8 +8,10 @@
 //         Meshes and instances are culled against the frustum by bounding sphere; skinned/morphed meshes are
 //         deformed once per frame (positions and normals) and reused by every pass.
 // Pass 3  shading: every covered pixel shaded once with three's physical model: direct lights (+ PCF shadows),
-//         hemisphere/ambient/light probes, image-based lighting from scene.environment (SH irradiance +
-//         prefiltered radiance, split-sum DFG + multi-scattering as in three), clearcoat, fog (view-space depth).
+//         hemisphere/ambient lights (diffuse and, since three r188, specular), image-based lighting from
+//         scene.environment (SH irradiance + prefiltered radiance, split-sum DFG + multi-scattering as in three),
+//         multi-bounce AO, clearcoat, fog (view-space depth). opts.revision picks the model: r188+ (ambient/hemi
+//         specular, multi-bounce AO, LightProbe ignored) or r186/r187 (LightProbe irradiance, single-bounce AO).
 //         Empty pixels get the background (colour, equirect/cube texture with blurriness/intensity/rotation, or
 //         2D texture).
 // Pass 4  forward: transparent and transmissive meshes, shaded per pixel and blended in linear HDR, back to
@@ -189,6 +191,8 @@ const VS = 18, NATTR = 14;
 
 export function createHQRenderer(opts) {
   const W = opts.width | 0, H = opts.height | 0, N = W * H;
+  // which three lighting model to match: the scene's three revision (runJob passes THREE.REVISION); default: latest
+  const R188 = (parseInt(opts.revision ?? 188, 10) || 188) >= 188;
   // points: 'webgpu' draws 1px points like three's WebGPURenderer (PointsMaterial.size is ignored there);
   // 'webgl' honours size / sizeAttenuation like WebGLRenderer.
   const state = { toneMapping: opts.toneMapping ?? 'none', exposure: opts.exposure ?? 1, shadows: opts.shadows ?? true, shadowMax: opts.shadowMax ?? 1024, points: opts.points ?? 'webgpu' };
@@ -390,7 +394,7 @@ export function createHQRenderer(opts) {
       if (!o.isLight) return;
       const c = o.color, I = o.intensity, e = o.matrixWorld.elements;
       if (o.isAmbientLight) { L.amb[0] += c.r * I; L.amb[1] += c.g * I; L.amb[2] += c.b * I; }
-      else if (o.isLightProbe) L.probes.push(o);
+      else if (o.isLightProbe) { if (!R188) L.probes.push(o); } // r188 deprecated LightProbe: it contributes nothing
       else if (o.isHemisphereLight) L.hemi.push({ d: unit(e[12], e[13], e[14]), sky: [c.r * I, c.g * I, c.b * I], gnd: [o.groundColor.r * I, o.groundColor.g * I, o.groundColor.b * I] });
       else if (o.isDirectionalLight) { o.target.updateMatrixWorld(); const t = o.target.matrixWorld.elements; L.dir.push({ d: unit(e[12] - t[12], e[13] - t[13], e[14] - t[14]), c: [c.r * I, c.g * I, c.b * I], shadow: shadowFor(o) }); }
       else if (o.isSpotLight) { o.target.updateMatrixWorld(); const t = o.target.matrixWorld.elements; L.spot.push({ p: [e[12], e[13], e[14]], c: [c.r * I, c.g * I, c.b * I], dist: o.distance, decay: o.decay, d: unit(e[12] - t[12], e[13] - t[13], e[14] - t[14]), co: Math.cos(o.angle), ci: Math.cos(o.angle * (1 - o.penumbra)), shadow: shadowFor(o) }); }
@@ -841,6 +845,26 @@ export function createHQRenderer(opts) {
     const a004 = Math.min(rr * rr, Math.pow(2, -9.28 * nv)) * rr + rg;
     DFG[0] = -1.04 * a004 + rb; DFG[1] = 1.04 * a004 + ra;
   }
+  // three r188 multiBounceOcclusion (Jimenez et al. 2016): light surfaces bounce light back into their crevices
+  const multiBounce = (v, a) => { const x = ((v * (2.0404 * a - 0.3324) + 0.6417 - 4.7951 * a) * v + 2.7552 * a + 0.6903) * v; return x > v ? x : v; };
+  // three's computeSpecularOcclusion: ao - (1 - (n·v + ao)^(2^(-1 - 16·roughness))), clamped
+  const specularOcclusion = (nv, ao, rough) => { if (ao >= 1) return 1; const s = ao - 1 + Math.pow(nv + ao, Math.pow(2, -1 - 16 * rough)); return s < 0 ? 0 : s > 1 ? 1 : s; };
+  // EnvironmentBRDF_MultiScattering: FssEss + Fms·Ems for one F0 channel, given the DFG pair and Ems = 1 - (x + y)
+  const msBRDF = (f0, f90, x, y, Ems) => { const fss = f0 * x + f90 * y, fav = f0 + (1 - f0) * 0.047619; return fss + fss * fav / (1 - Ems * fav) * Ems; };
+  /** Radiance (÷π) of the ambient and hemisphere lights along world direction d at a GGX roughness, as three r188's
+   * AmbientLightNode/HemisphereLightNode feed indirectRadiance (without the hemisphere's pixel-footprint box filter). */
+  const R3 = new Float64Array(3);
+  function lightRadiance(dx, dy, dz, rough, out) {
+    const L = LIGHTS;
+    out[0] = L.amb[0] * INV_PI; out[1] = L.amb[1] * INV_PI; out[2] = L.amb[2] * INV_PI;
+    if (!L.hemi.length) return;
+    const a = rough * rough, t = 2 * a / (a + 1), t2 = t * t;
+    for (let hi = 0; hi < L.hemi.length; hi++) {
+      const h = L.hemi[hi], d = dx * h.d[0] + dy * h.d[1] + dz * h.d[2], s = Math.sqrt(d * d + t2 * (1 - d * d));
+      let w = d / Math.max(2 * s, 2e-4) + 0.5; w = w < 0 ? 0 : w > 1 ? 1 : w;
+      out[0] += (h.gnd[0] + (h.sky[0] - h.gnd[0]) * w) * INV_PI; out[1] += (h.gnd[1] + (h.sky[1] - h.gnd[1]) * w) * INV_PI; out[2] += (h.gnd[2] + (h.sky[2] - h.gnd[2]) * w) * INV_PI;
+    }
+  }
 
   const DS = { nx: 0, ny: 0, nz: 0, vx: 0, vy: 0, vz: 0, dr: 0, dg: 0, db: 0, a2: 0, f0r: 0, f0g: 0, f0b: 0, f90: 1, spec: true, toon: false, cc: 0, cca2: 0 };
   /** One direct light with N·L = nl > 0 (tested by the caller, before any shadow lookup). */
@@ -882,24 +906,27 @@ export function createHQRenderer(opts) {
       const a2 = rough ** 4;
       const dr = r * (1 - metal), dg = g * (1 - metal), db = b * (1 - metal);
       // F0 / F90 (MeshPhysicalMaterial ior + specularColor/Intensity; standard: ior 1.5 -> 0.04)
-      let f0r, f0g, f0b, f90 = 1;
+      let f0r, f0g, f0b, f90 = 1, sr = 0.04, sg = 0.04, sb = 0.04; // s*: dielectric F0 (three's specularColor), f0*: blended with metal
       if (kind === 'phong' && mat.specularPhong) { f0r = mat.specularPhong[0]; f0g = mat.specularPhong[1]; f0b = mat.specularPhong[2]; }
       else {
         const f0 = ((mat.ior - 1) / (mat.ior + 1)) ** 2;
-        const sr = Math.min(f0 * mat.specColor[0], 1) * mat.specInt, sg = Math.min(f0 * mat.specColor[1], 1) * mat.specInt, sb = Math.min(f0 * mat.specColor[2], 1) * mat.specInt;
+        sr = Math.min(f0 * mat.specColor[0], 1) * mat.specInt; sg = Math.min(f0 * mat.specColor[1], 1) * mat.specInt; sb = Math.min(f0 * mat.specColor[2], 1) * mat.specInt;
         f0r = sr + (r - sr) * metal; f0g = sg + (g - sg) * metal; f0b = sb + (b - sb) * metal; f90 = metal + (1 - metal) * mat.specInt;
       }
       const spec = !lambert && !toon;
       const cc = physical ? mat.clearcoat : 0, ccr = Math.max(mat.ccRough, 0.0525);
       const L = LIGHTS;
-      // indirect diffuse irradiance from lights
+      // indirect diffuse irradiance from ambient and hemisphere lights (three r188 no longer evaluates LightProbe)
       let ir = L.amb[0], ig = L.amb[1], ib = L.amb[2];
       for (let hi = 0; hi < L.hemi.length; hi++) { const h = L.hemi[hi]; const w = 0.5 * (nx * h.d[0] + ny * h.d[1] + nz * h.d[2]) + 0.5; ir += h.gnd[0] + (h.sky[0] - h.gnd[0]) * w; ig += h.gnd[1] + (h.sky[1] - h.gnd[1]) * w; ib += h.gnd[2] + (h.sky[2] - h.gnd[2]) * w; }
       for (let k = 0; k < L.probes.length; k++) { const p = L.probes[k]; p.sh.getIrradianceAt(PROBE_N.set(nx, ny, nz), PROBE_C); ir += PROBE_C.x * p.intensity; ig += PROBE_C.y * p.intensity; ib += PROBE_C.z * p.intensity; }
+      const modern = physical && R188; // three r188's physical indirect model, else r186/r187's
       const ao = SURF.ao;
-      // direct (accumulates diffuse into D3, specular into E3 and clearcoat into CC3 via shared state)
+      // direct (accumulates diffuse into D3, specular into E3 and clearcoat into CC3 via shared state); the physical
+      // model adds its indirect diffuse below, with the environment's irradiance
       E3[0] = E3[1] = E3[2] = 0; CC3[0] = CC3[1] = CC3[2] = 0;
-      D3[0] = ir * dr * INV_PI * ao; D3[1] = ig * dg * INV_PI * ao; D3[2] = ib * db * INV_PI * ao;
+      if (modern) D3[0] = D3[1] = D3[2] = 0;
+      else { D3[0] = ir * dr * INV_PI * ao; D3[1] = ig * dg * INV_PI * ao; D3[2] = ib * db * INV_PI * ao; }
       DS.nx = nx; DS.ny = ny; DS.nz = nz; DS.vx = vx; DS.vy = vy; DS.vz = vz; DS.dr = dr; DS.dg = dg; DS.db = db;
       DS.a2 = a2; DS.f0r = f0r; DS.f0g = f0g; DS.f0b = f0b; DS.f90 = f90; DS.spec = spec; DS.toon = toon; DS.cc = cc; DS.cca2 = ccr ** 4;
       const recv = mat.recv;
@@ -935,7 +962,36 @@ export function createHQRenderer(opts) {
       const env = mat.hasEnvMap ? mat.env : ENV;
       const nvDot = nx * vx + ny * vy + nz * vz;
       let ccEnvR = 0, ccEnvG = 0, ccEnvB = 0;
-      if (env) {
+      if (modern) {
+        // three r188 PhysicalLightingModel.indirect*: ambient and hemisphere lights reflect as a distant environment
+        // (indirectRadiance), the multi-scattering lobe scales the radiance, AO is multi-bounce on both diffuse and
+        // (roughness-aware) specular occlusion
+        const ei = env ? (mat.hasEnvMap ? 1 : ENVINT) * mat.envInt : 0, rot = mat.hasEnvMap ? mat.envRot : ENVROT;
+        if (env) { envDir(nx, ny, nz, rot); env.irradiance(T3[0], T3[1], T3[2], C3); ir += C3[0] * ei; ig += C3[1] * ei; ib += C3[2] * ei; }
+        const nv = Math.max(nvDot, 0);
+        dfgApprox(rough, nv); const fabx = DFG[0], faby = DFG[1], Ems = 1 - fabx - faby;
+        // EnvironmentBRDF_MultiScattering (FssEss + Fms·Ems) for the dielectric F0 and for the metal F0, mixed by metalness
+        const tdR = msBRDF(sr, f90, fabx, faby, Ems), tdG = msBRDF(sg, f90, fabx, faby, Ems), tdB = msBRDF(sb, f90, fabx, faby, Ems);
+        let tR = tdR, tG = tdG, tB = tdB;
+        if (metal > 0) { tR += (msBRDF(r, f90, fabx, faby, Ems) - tdR) * metal; tG += (msBRDF(g, f90, fabx, faby, Ems) - tdG) * metal; tB += (msBRDF(b, f90, fabx, faby, Ems) - tdB) * metal; }
+        // radiance along the reflection bent toward the normal for rough surfaces (createRadianceContext)
+        let rx = -vx + 2 * nvDot * nx, ry = -vy + 2 * nvDot * ny, rz = -vz + 2 * nvDot * nz;
+        const bend = rough ** 4; rx += (nx - rx) * bend; ry += (ny - ry) * bend; rz += (nz - rz) * bend; const rl = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;
+        lightRadiance(rx / rl, ry / rl, rz / rl, rough, R3);
+        if (env) { envDir(rx / rl, ry / rl, rz / rl, rot); env.radiance(T3[0], T3[1], T3[2], rough, C3); R3[0] += C3[0] * ei; R3[1] += C3[1] * ei; R3[2] += C3[2] * ei; }
+        const so = specularOcclusion(nv, ao, rough);
+        outR += ir * multiBounce(ao, dr) * dr * INV_PI * (1 - tdR) + R3[0] * tR * multiBounce(so, f0r);
+        outG += ig * multiBounce(ao, dg) * dg * INV_PI * (1 - tdG) + R3[1] * tG * multiBounce(so, f0g);
+        outB += ib * multiBounce(ao, db) * db * INV_PI * (1 - tdB) + R3[2] * tB * multiBounce(so, f0b);
+        if (cc > 0) { // clearcoat indirect: radiance × EnvironmentBRDF(0.04, 1, clearcoatRoughness) × specular occlusion
+          let rx = -vx + 2 * nvDot * nx, ry = -vy + 2 * nvDot * ny, rz = -vz + 2 * nvDot * nz;
+          const bend = ccr ** 4; rx += (nx - rx) * bend; ry += (ny - ry) * bend; rz += (nz - rz) * bend; const rl = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;
+          lightRadiance(rx / rl, ry / rl, rz / rl, ccr, R3);
+          if (env) { envDir(rx / rl, ry / rl, rz / rl, rot); env.radiance(T3[0], T3[1], T3[2], ccr, C3); R3[0] += C3[0] * ei; R3[1] += C3[1] * ei; R3[2] += C3[2] * ei; }
+          dfgApprox(ccr, Math.max(nvDot, 1e-4)); const k = (0.04 * DFG[0] + DFG[1]) * specularOcclusion(nv, ao, ccr);
+          ccEnvR = R3[0] * k; ccEnvG = R3[1] * k; ccEnvB = R3[2] * k;
+        }
+      } else if (env) { // three <= r187, and non-physical materials (phong/lambert/toon) on r188
         const ei = (mat.hasEnvMap ? 1 : ENVINT) * mat.envInt, rot = mat.hasEnvMap ? mat.envRot : ENVROT;
         envDir(nx, ny, nz, rot); env.irradiance(T3[0], T3[1], T3[2], C3);
         const iblR = C3[0] * ei, iblG = C3[1] * ei, iblB = C3[2] * ei;
@@ -956,7 +1012,7 @@ export function createHQRenderer(opts) {
           outG += (C3[1] * ei * ssG + msG * iblG * INV_PI) * so + dg * (1 - tot) * iblG * INV_PI * ao;
           outB += (C3[2] * ei * ssB + msB * iblB * INV_PI) * so + db * (1 - tot) * iblB * INV_PI * ao;
         } else { outR += dr * iblR * INV_PI * ao; outG += dg * iblG * INV_PI * ao; outB += db * iblB * INV_PI * ao; }
-        if (cc > 0) { // clearcoat indirect: radiance × EnvironmentBRDF(0.04, 1, clearcoatRoughness)
+        if (cc > 0) { // clearcoat indirect (<= r187): radiance × EnvironmentBRDF(0.04, 1, clearcoatRoughness)
           const nv = Math.max(nvDot, 1e-4);
           let rx = -vx + 2 * nvDot * nx, ry = -vy + 2 * nvDot * ny, rz = -vz + 2 * nvDot * nz;
           const bend = ccr ** 4; rx += (nx - rx) * bend; ry += (ny - ry) * bend; rz += (nz - rz) * bend; const rl = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;

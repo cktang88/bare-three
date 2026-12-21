@@ -100,7 +100,7 @@ export async function createDawnRenderer(THREE, opts) {
       freeUploaded(renderer);
       const px = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, W, H);
       const h16 = new Uint16Array(px.buffer, px.byteOffset, px.byteLength / 2);
-      const stride = px.byteLength === W * H * 8 ? W * 4 : Math.ceil((W * 8) / 256) * 128; // r186 pads rows to 256 bytes
+      const stride = px.byteLength === W * H * 8 ? W * 4 : Math.ceil((W * 8) / 256) * 128; // r186 keeps the 256-byte row padding; r188 returns tight rows
       const ex = state.exposure, tm = state.toneMapping === 'aces';
       if (!tm && ex === 1) {
         // the common case: half float -> sRGB byte in one table lookup per channel
@@ -139,27 +139,24 @@ const prepared = new WeakSet();
 const widened = new WeakSet();
 /**
  * Float16BufferAttribute (half-float vertex data, e.g. compacted glTF colours/positions) -> Float32BufferAttribute.
- * three r186's WebGPU backend asks for the invalid vertex format "float16x3", and the CPU backends would read the
- * raw half bits as numbers. Once per geometry; call before every render (new geometry may appear between frames).
+ * three <= r186 stores the raw half bits in a Uint16Array: its WebGPU backend asks for the invalid vertex format
+ * "float16x3", and the CPU backends would read the bits as numbers. r187+ stores the values in a Float16Array
+ * (or, where the runtime lacks one, e.g. Node 22, a Float32Array), which the CPU backends' Float32 fast paths
+ * cannot take either. Once per geometry; call before every render (new geometry may appear between frames).
  */
 export function widenHalfFloats(scene, THREE) {
-  const fromHalf = halfToFloat();
+  const widen = (a) => {
+    let f = a.array;
+    if (f instanceof Uint16Array) { const fromHalf = halfToFloat(); f = new Float32Array(f.length); for (let i = 0; i < f.length; i++) f[i] = fromHalf[a.array[i]]; }
+    else if (!(f instanceof Float32Array)) f = Float32Array.from(f);
+    return new THREE.BufferAttribute(f, a.itemSize, a.normalized);
+  };
   scene.traverse((o) => {
     const g = o.geometry;
     if (!g?.attributes || widened.has(g)) return;
     widened.add(g);
-    for (const [name, a] of Object.entries(g.attributes)) {
-      if (!a.isFloat16BufferAttribute) continue;
-      const f = new Float32Array(a.array.length);
-      for (let i = 0; i < f.length; i++) f[i] = fromHalf[a.array[i]];
-      g.setAttribute(name, new THREE.BufferAttribute(f, a.itemSize, a.normalized));
-    }
-    for (const [name, list] of Object.entries(g.morphAttributes ?? {})) list.forEach((a, i) => {
-      if (!a.isFloat16BufferAttribute) return;
-      const f = new Float32Array(a.array.length);
-      for (let j = 0; j < f.length; j++) f[j] = fromHalf[a.array[j]];
-      g.morphAttributes[name][i] = new THREE.BufferAttribute(f, a.itemSize, a.normalized);
-    });
+    for (const [name, a] of Object.entries(g.attributes)) if (a.isFloat16BufferAttribute) g.setAttribute(name, widen(a));
+    for (const list of Object.values(g.morphAttributes ?? {})) list.forEach((a, i) => { if (a.isFloat16BufferAttribute) list[i] = widen(a); });
   });
 }
 const cpuDecoded = new Set(); // data textures we created from CPU-decoded images, freed once uploaded

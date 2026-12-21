@@ -124,6 +124,7 @@ export async function runJob(job, THREE, TSL = null) {
   const ropts = { width: W * SS, height: H * SS, toneMapping: tm, exposure: +(job.exposure ?? 1) };
   ropts.points = job.points ?? (THREE.WebGPURenderer ? 'webgpu' : 'webgl');
   ropts.shadows = bool(job.shadows, true);
+  ropts.revision = THREE.REVISION; // hq matches the lighting model of this three version
   ropts.keep = bool(job.keepDevice, false); // dawn: keep the renderer (and its pipeline caches) for the next job
   // lazily decoded images (node-images.mjs): decode what the visible scene uses, sized for this output
   // a texture rarely covers more than half the frame at full detail; trilinear mips pick lower levels anyway

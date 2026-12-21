@@ -11,7 +11,7 @@ bare-three has four ways to turn a three.js scene into pixels. Three of them are
 
 `backend=auto` (the default) picks `dawn` when it finds TSL nodes and `webgpu` is installed: on materials (`colorNode`, `positionNode`, …) or on the scene (`backgroundNode`, `environmentNode`, `fogNode`). Otherwise it picks `hq`. The result's `autoReason` says why.
 
-Versions: three r186 and r188 are tested; anything ≥ 0.170 should work on the CPU backends. dawn needs npm `webgpu` (0.6.x) and a Vulkan driver (see the README).
+Versions: three r186 and r188 are tested (Dawn references for both in `test/ref/`). hq follows the lighting model of the three version the scene was given (`THREE.REVISION`): r188 changed ambient/hemisphere lighting, multi-bounce AO and LightProbe; anything ≥ 0.170 should work on the CPU backends. dawn needs npm `webgpu` (0.6.x) and a Vulkan driver (see the README).
 
 ## Support matrix
 
@@ -36,7 +36,7 @@ Versions: three r186 and r188 are tested; anything ≥ 0.170 should work on the 
 | LOD (`autoUpdate`) | ✅² | ✅² | ✅² | ✅ |
 | Clipping planes | ❌ | ❌ | ❌ | ✅ |
 
-¹ bare-three widens them to Float32 once per geometry. three r186's WebGPU backend asks for the invalid vertex format `float16x3`, and the CPU backends would otherwise read raw half bits.
+¹ bare-three widens them to Float32 once per geometry. three r186 keeps raw half bits in a `Uint16Array` (its WebGPU backend asks for the invalid vertex format `float16x3`, and the CPU backends would read the bits as numbers); r187+ keeps the values in a `Float16Array` (a `Float32Array` where the runtime has none, e.g. Node 22).
 ² `runJob` calls three's `LOD.update(camera)` before every render, as three's renderers do while projecting.
 
 ### Materials
@@ -82,8 +82,9 @@ Versions: three r186 and r188 are tested; anything ≥ 0.170 should work on the 
 | | wasm | js | hq | dawn |
 |---|---|---|---|---|
 | Ambient, Hemisphere, Directional, Point, Spot (three's physical units and falloff) | ✅ per vertex | ✅ per vertex | ✅ per pixel | ✅ |
+| Ambient/Hemisphere specular on Standard/Physical (three r188+) | ❌ (diffuse only) | ❌ (diffuse only) | ✅ on r188+ scenes (no horizon box filter) | ✅ |
 | RectAreaLight | ❌ | ❌ | ≈ (as a point light) | ✅ (needs `RectAreaLightTexturesLib.init()`) |
-| LightProbe (SH) | ❌ | ❌ | ✅ | ✅ |
+| LightProbe (SH; three r188 deprecated it and no longer evaluates it) | ❌ | ❌ | ✅ on r186/r187 scenes, ignored on r188+ (as three) | r186/r187 only |
 | Shadows: directional and spot (PCF, bias, normal bias) | ❌ | ❌ | ✅ | ✅ |
 | Shadows: point lights, VSM, shadow intensity | ❌ | ❌ | ❌ | ✅ |
 | `scene.environment` IBL (equirect or cube; rotation, intensity) | ❌ | ❌ | ≈ (SH9 irradiance + prefiltered equirect, slightly darker at high roughness than PMREM) | ✅ |
