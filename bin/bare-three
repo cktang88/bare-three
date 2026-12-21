@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# bare-three client: render through the warm daemon with curl (no Node start-up per shot).
+# Starts the daemon on first use (in the background, exits by itself after BARE_THREE_IDLE seconds idle).
+#
+#   bare-three <scene-module> <out.png> [W] [H] [--ss=2] [--tm=aces] [--orbit=4] [--backend=js] ...
+#   bare-three status | stop | start
+#
+# Env: BARE_THREE_SOCK (socket path), BARE_THREE_ROOT (project to resolve three/tsx from; default $PWD),
+#      BARE_THREE_POOL, BARE_THREE_THREE (core|webgpu), BARE_THREE_IDLE (seconds), BARE_THREE_NODE (node binary).
+set -euo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SOCK="${BARE_THREE_SOCK:-${TMPDIR:-/tmp}/bare-three-$(id -u).sock}"
+NODE="${BARE_THREE_NODE:-node}"
+
+call() { curl -sS --fail-with-body --max-time 120 --unix-socket "$SOCK" "$@"; }
+up() { [ -S "$SOCK" ] && curl -s --max-time 2 --unix-socket "$SOCK" http://x/health >/dev/null 2>&1; }
+start() {
+  up && return 0
+  local log="${TMPDIR:-/tmp}/bare-three-$(id -u).log"
+  BARE_THREE_SOCK="$SOCK" nohup "$NODE" --max-semi-space-size=1 "$HERE/daemon.mjs" --root="${BARE_THREE_ROOT:-$PWD}" >>"$log" 2>&1 &
+  for _ in $(seq 1 100); do up && return 0; sleep 0.05; done
+  echo "bare-three: daemon did not start, see $log" >&2; return 1
+}
+
+case "${1:-}" in
+  ""|-h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+  status) up && call http://x/health || { echo '{"ok":false,"error":"not running"}'; exit 1; }; exit 0 ;;
+  stop) up && call -X POST http://x/shutdown || true; exit 0 ;;
+  start) start; call http://x/health; exit 0 ;;
+esac
+
+json_str() { local s="${1//\\/\\\\}"; s="${s//\"/\\\"}"; printf '"%s"' "$s"; }
+pos=(); body=""
+for a in "$@"; do
+  if [[ "$a" =~ ^--([A-Za-z_-]+)=(.*)$ ]]; then body+=",$(json_str "${BASH_REMATCH[1]}"):$(json_str "${BASH_REMATCH[2]}")"
+  else pos+=("$a"); fi
+done
+[ "${#pos[@]}" -ge 1 ] || { echo "usage: bare-three <scene-module> <out.png> [W] [H] [--key=value...]" >&2; exit 2; }
+body="{\"scene\":$(json_str "${pos[0]}"),\"out\":$(json_str "${pos[1]:-out.png}"),\"w\":$(json_str "${pos[2]:-512}"),\"h\":$(json_str "${pos[3]:-384}"),\"cwd\":$(json_str "$PWD")$body}"
+start
+call -X POST -H 'content-type: application/json' --data-binary "$body" http://x/render
