@@ -8,7 +8,7 @@
 // lighter than three/webgpu, but no TSL and no dawn backend).
 import path from 'node:path';
 import { runJob } from '../src/job.mjs';
-import { resolveFrom } from '../src/resolve.mjs';
+import { resolveFrom, importThree } from '../src/resolve.mjs';
 
 const pos = [], flags = {};
 for (const a of process.argv.slice(2)) {
@@ -20,7 +20,7 @@ if (!scene) { console.error('usage: shot.mjs <scene-module> <out.png> [W] [H] [-
 const flavor = flags.three === 'core' ? 'core' : 'webgpu';
 const from = flags.root ? path.resolve(flags.root) : path.dirname(path.resolve(scene)); // --root=<project> to use another project's three
 const spec = flavor === 'webgpu' ? 'three/webgpu' : 'three';
-const THREE = await import(resolveFrom(from, spec) ?? spec);
+const THREE = await importThree(from, spec);
 const TSL = flavor === 'webgpu' ? await import(resolveFrom(from, 'three/tsl') ?? 'three/tsl') : null;
 let code = 0;
 try {

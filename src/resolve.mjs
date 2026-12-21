@@ -32,3 +32,13 @@ export function resolveFrom(root, spec) {
     if (path.dirname(dir) === dir) return null;
   }
 }
+
+/** three namespaces -> the file URL they were imported from, so addons (examples/jsm) load against the same copy. */
+export const threeURLs = new WeakMap();
+/** import(resolveFrom(root, spec) ?? spec) and remember where that three came from. */
+export async function importThree(root, spec) {
+  const url = resolveFrom(root, spec);
+  const ns = await import(url ?? spec);
+  threeURLs.set(ns, url ?? import.meta.resolve(spec));
+  return ns;
+}

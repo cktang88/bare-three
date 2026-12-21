@@ -134,7 +134,7 @@ export async function runJob(job, THREE, TSL = null) {
 
   const SW = W * cols, sheet = new Uint8Array(SW * H * rows * 4);
   const times = [];
-  let tile = 0, tris = 0;
+  let tile = 0, tris = 0, lighting = null; const lightsCulled = [];
   try {
     for (const f of list) {
       f.before?.(f.t);
@@ -145,6 +145,7 @@ export async function runJob(job, THREE, TSL = null) {
         camera.updateMatrixWorld(); scene.traverse((o) => { if (o.isLOD && o.autoUpdate) o.update(camera); });
         const px = await r.render(scene, camera);
         times.push(+r.stats.ms.toFixed(1)); tris = r.stats.triangles;
+        if (r.stats.lighting) { lighting = r.stats.lighting; lightsCulled.push(r.stats.lightsCulled); }
         const ox = (tile % cols) * W, oy = Math.floor(tile / cols) * H;
         if (SS === 1) {
           for (let y = 0; y < H; y++) sheet.set(px.subarray(y * W * 4, (y + 1) * W * 4), ((oy + y) * SW + ox) * 4);
@@ -168,7 +169,7 @@ export async function runJob(job, THREE, TSL = null) {
   const tmp = `${out}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tmp, encodePNG(sheet, SW, H * rows)); fs.renameSync(tmp, out);
   return {
-    out, width: SW, height: H * rows, tiles, backend, ...(autoReason ? { autoReason } : {}), triangles: tris, ...(images?.decoded ? { images } : {}),
+    out, width: SW, height: H * rows, tiles, backend, ...(autoReason ? { autoReason } : {}), triangles: tris, ...(images?.decoded ? { images } : {}), ...(lighting ? { lighting, lightsCulled } : {}),
     ms: { load: Math.round(tLoad - t0), frames: times, png: Math.round(performance.now() - tRender), total: Math.round(performance.now() - t0) },
   };
 }

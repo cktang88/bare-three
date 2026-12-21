@@ -4,7 +4,7 @@
 // map skips most shader compilation. Like the workers, every job gets a fresh module graph for scene and project
 // code (resolve hook below); the daemon recycles the child after a few jobs, above a memory threshold or when idle.
 import module from 'node:module';
-import { resolveFrom } from './resolve.mjs';
+import { resolveFrom, importThree } from './resolve.mjs';
 import { runJob } from './job.mjs';
 
 let gen = 0, ready = null;
@@ -26,7 +26,7 @@ async function warm({ root, tsx }) {
     const api = resolveFrom(root, 'tsx/esm/api') ?? resolveFrom(new URL('..', import.meta.url).pathname, 'tsx/esm/api');
     if (api) (await import(api)).register();
   }
-  const THREE = await import(resolveFrom(root, 'three/webgpu') ?? 'three/webgpu');
+  const THREE = await importThree(root, 'three/webgpu');
   const TSL = await import(resolveFrom(root, 'three/tsl') ?? 'three/tsl');
   return { THREE, TSL };
 }

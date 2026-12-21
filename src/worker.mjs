@@ -11,7 +11,7 @@
 // { needDawn } and the daemon re-runs the job in a short-lived child process (src/child.mjs).
 import module from 'node:module';
 import { parentPort, workerData } from 'node:worker_threads';
-import { resolveFrom } from './resolve.mjs';
+import { resolveFrom, importThree } from './resolve.mjs';
 import { loadModule } from './softwasm.mjs';
 import { runJob } from './job.mjs';
 
@@ -35,8 +35,7 @@ if (tsx) {
   const api = resolveFrom(root, 'tsx/esm/api') ?? resolveFrom(new URL('..', import.meta.url).pathname, 'tsx/esm/api');
   if (api) (await import(api)).register();
 }
-const threeURL = resolveFrom(root, flavor === 'webgpu' ? 'three/webgpu' : 'three') ?? (flavor === 'webgpu' ? 'three/webgpu' : 'three');
-const THREE = await import(threeURL);
+const THREE = await importThree(root, flavor === 'webgpu' ? 'three/webgpu' : 'three');
 let TSL = null;
 if (flavor === 'webgpu') TSL = await import(resolveFrom(root, 'three/tsl') ?? 'three/tsl');
 await loadModule();

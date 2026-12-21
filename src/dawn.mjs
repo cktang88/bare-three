@@ -4,6 +4,8 @@
 // Optional peer dependency: `npm i webgpu`.
 import fs from 'node:fs';
 import path from 'node:path';
+import { threeURLs } from './resolve.mjs';
+import { loadDynamicLighting, countBatchable, fitCapacity } from './dynlights.mjs';
 
 let installed = false;
 /** Point the Vulkan loader at a CPU driver when none is configured. Must run on the MAIN thread: a worker's
@@ -67,7 +69,7 @@ export const keptRenderer = () => shared?.renderer ?? null;
 
 export async function createDawnRenderer(THREE, opts) {
   await installDawn();
-  if (!THREE.WebGPURenderer) THREE = await import('three/webgpu');
+  if (!THREE.WebGPURenderer) { THREE = await import('three/webgpu'); threeURLs.set(THREE, import.meta.resolve('three/webgpu')); }
   const W = opts.width | 0, H = opts.height | 0;
   // A kept renderer keeps three's program and pipeline caches (keyed by shader code and render state) and Dawn's
   // own per-device caches, so a later job with the same materials skips WGSL -> SPIR-V -> LLVM compilation.
@@ -98,6 +100,13 @@ export async function createDawnRenderer(THREE, opts) {
       // point lights makes each pipeline ~4x bigger and slower to compile. A point/spot light whose range sphere
       // misses the view frustum lights no visible pixel, so hide it for this render (same image). Only when the
       // scene has more than BARE_THREE_CULL_LIGHTS (16) ranged point/spot lights.
+      // Above the same count, switch to three's DynamicLighting (lights in uniform arrays, one shader for any light
+      // set; see dynlights.mjs), with our fix for its dropped environment light. BARE_THREE_DYN_LIGHTS=0|1 forces it.
+      const counts = countBatchable(scene);
+      const dyn = DYN_MODE === '1' || (DYN_MODE !== '0' && counts.total > CULL_MIN_LIGHTS) ? await dynLighting(renderer, THREE) : null;
+      if (dyn) fitCapacity(dyn, scene, counts);
+      renderer.lighting = dyn ?? classicLighting(renderer);
+      stats.lighting = dyn ? 'dynamic' : 'default';
       const hidden = opts.cullLights === false ? [] : cullLights(scene, camera, THREE);
       stats.lightsCulled = hidden.length;
       renderer.setRenderTarget(rt);
@@ -140,6 +149,16 @@ export async function createDawnRenderer(THREE, opts) {
 }
 
 function destroy(renderer) { const dev = renderer.backend?.device; renderer.dispose(); dev?.destroy?.(); }
+
+const DYN_MODE = process.env.BARE_THREE_DYN_LIGHTS ?? 'auto';
+const lightings = new WeakMap(); // renderer -> { classic, dyn }
+const classicLighting = (r) => { const l = lightings.get(r) ?? lightings.set(r, {}).get(r); return (l.classic ??= r.lighting); };
+async function dynLighting(r, THREE) {
+  classicLighting(r);
+  const l = lightings.get(r);
+  if (l.dyn === undefined) { const C = await loadDynamicLighting(THREE, threeURLs.get(THREE)); l.dyn = C ? new C() : null; }
+  return l.dyn;
+}
 
 let CL = null;
 const CULL_MIN_LIGHTS = +(process.env.BARE_THREE_CULL_LIGHTS ?? 16);
