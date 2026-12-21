@@ -44,6 +44,9 @@ async function imageSize(b, sharp) {
 
 const pending = new Set(); // placeholders not decoded yet
 
+/** Forget undecoded placeholders (end of a job in a reused process, so old scenes can be collected). */
+export function clearPending() { pending.clear(); }
+
 /** A not-yet-decoded image: real size, data null, decoded by prepareImages(). */
 async function lazyImage(bytes, opts, flip = false) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);

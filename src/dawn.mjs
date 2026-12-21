@@ -62,17 +62,28 @@ function aces(r, g, b, out) {
  * @param {object} THREE  three/webgpu namespace
  * @param {{width:number,height:number,toneMapping?:string,exposure?:number,shadows?:boolean}} opts
  */
+let shared = null; // { THREE, renderer } kept across jobs by a warm process (opts.keep)
+export const keptRenderer = () => shared?.renderer ?? null;
+
 export async function createDawnRenderer(THREE, opts) {
   await installDawn();
   if (!THREE.WebGPURenderer) THREE = await import('three/webgpu');
   const W = opts.width | 0, H = opts.height | 0;
-  const renderer = new THREE.WebGPURenderer({ canvas: fakeCanvas(W, H), antialias: false });
-  await renderer.init();
-  if (opts.shadows !== false) { renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap; }
+  // A kept renderer keeps three's program and pipeline caches (keyed by shader code and render state) and Dawn's
+  // own per-device caches, so a later job with the same materials skips WGSL -> SPIR-V -> LLVM compilation.
+  let renderer = opts.keep && shared?.THREE === THREE ? shared.renderer : null;
+  if (!renderer) {
+    if (shared) { const s = shared; shared = null; destroy(s.renderer); }
+    renderer = new THREE.WebGPURenderer({ canvas: fakeCanvas(W, H), antialias: false });
+    await renderer.init();
+    // r187+ starts its internal frame loop on the first render() and r188 lets us drive it (frameAutoUpdate);
+    // r186 starts it in init(), where (through the rAF polyfill) it resets renderer.info every tick: stop it.
+    if ('frameAutoUpdate' in renderer) renderer.frameAutoUpdate = false; else renderer._animation?.stop?.();
+    if (opts.keep) shared = { THREE, renderer };
+  }
+  renderer.shadowMap.enabled = opts.shadows !== false; renderer.shadowMap.type = THREE.PCFShadowMap;
   const rt = new THREE.RenderTarget(W, H, { type: THREE.HalfFloatType });
-  // r187+ starts its internal frame loop on the first render() and r188 lets us drive it (frameAutoUpdate);
-  // r186 starts it in init(), where (through the rAF polyfill) it resets renderer.info every tick: stop it.
-  if ('frameAutoUpdate' in renderer) renderer.frameAutoUpdate = false; else renderer._animation?.stop?.();
+  const seen = new Set(); // scenes rendered by this job, whose textures a kept renderer releases at dispose
   const out8 = new Uint8ClampedArray(W * H * 4), c = new Float64Array(3);
   const stats = { ms: 0, triangles: 0, backend: renderer.backend.constructor.name };
   const state = { toneMapping: opts.toneMapping ?? 'none', exposure: opts.exposure ?? 1 };
@@ -82,6 +93,7 @@ export async function createDawnRenderer(THREE, opts) {
       const t0 = performance.now();
       renderer.updateFrame?.();
       prepareForWebGPU(scene, THREE);
+      if (opts.keep) seen.add(scene);
       renderer.setRenderTarget(rt);
       renderer.render(scene, camera);
       stats.triangles = renderer.info.render.triangles;
@@ -107,9 +119,21 @@ export async function createDawnRenderer(THREE, opts) {
       stats.ms = performance.now() - t0;
       return out8;
     },
-    dispose() { rt.dispose(); const dev = renderer.backend?.device; renderer.dispose(); dev?.destroy?.(); },
+    dispose() {
+      rt.dispose(); renderer.setRenderTarget(null);
+      if (shared?.renderer !== renderer) return destroy(renderer);
+      // kept: free this job's GPU textures now (geometry buffers go with GC; pipelines stay cached on purpose)
+      for (const sc of seen) {
+        const done = new Set(), tex = (t) => { if (t?.isTexture && !done.has(t)) { done.add(t); t.dispose(); } };
+        tex(sc.background); tex(sc.environment);
+        sc.traverse((o) => { for (const m of Array.isArray(o.material) ? o.material : o.material ? [o.material] : []) for (const v of Object.values(m)) tex(v); });
+      }
+      seen.clear(); cpuDecoded.clear();
+    },
   };
 }
+
+function destroy(renderer) { const dev = renderer.backend?.device; renderer.dispose(); dev?.destroy?.(); }
 
 const prepared = new WeakSet();
 const cpuDecoded = new Set(); // data textures we created from CPU-decoded images, freed once uploaded

@@ -10,8 +10,8 @@
 //   GET  /health  -> pool/queue/memory;   POST /shutdown (drains running jobs first)
 //
 // Workers stay warm and are reused for up to BARE_THREE_REUSE jobs (each job still gets a fresh module graph for
-// the scene and project code, see src/worker.mjs). dawn jobs run in their own short-lived child process, one at
-// a time, because Dawn's native memory is only returned at process exit.
+// the scene and project code, see src/worker.mjs). dawn jobs run in one separate child process, one at a time,
+// because Dawn's native memory is only returned at process exit; that child is kept warm with tighter limits.
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -71,15 +71,41 @@ function ask(w, job, deadline) {
   });
 }
 
-/** dawn jobs: own process, one at a time (lavapipe already uses 2 threads, and each Dawn instance is ~250 MB). */
+/**
+ * dawn jobs: one child process, one job at a time (lavapipe already uses 2 threads, and a Dawn instance with a big
+ * scene can hold GBs of native memory that only process exit returns). The child stays warm for later jobs: three's
+ * program/pipeline caches and Dawn's device survive, which roughly halves a repeat render. It is replaced after
+ * DAWN_REUSE jobs, once its RSS passes DAWN_RSS_MB, after an error or a fresh job, and it exits after DAWN_IDLE_S idle.
+ */
+const DAWN_REUSE = Math.max(1, +(env.BARE_THREE_DAWN_REUSE ?? 12));
+const DAWN_RSS_MB = +(env.BARE_THREE_DAWN_RSS_MB ?? 1024);
+const DAWN_IDLE_S = +(env.BARE_THREE_DAWN_IDLE ?? 60);
+let dawnChild = null;
+function dawnProcess() {
+  if (dawnChild && !dawnChild.dead) { clearTimeout(dawnChild.idle); return dawnChild; }
+  const c = fork(CHILD, { execArgv: ['--max-semi-space-size=1'], serialization: 'advanced', stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  c.jobs = 0; c.dead = false;
+  c.once('exit', () => { c.dead = true; clearTimeout(c.idle); if (dawnChild === c) dawnChild = null; });
+  return (dawnChild = c);
+}
+function retire(c) { if (!c.dead) c.kill('SIGKILL'); if (dawnChild === c) dawnChild = null; }
 function runDawn(job, deadline) {
   const run = () => new Promise((resolve, reject) => {
-    const c = fork(CHILD, { execArgv: ['--max-semi-space-size=1'], serialization: 'advanced', stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
-    const timer = setTimeout(() => { c.kill('SIGKILL'); reject(new Error(`job timed out after ${JOB_TIMEOUT_MS} ms`)); }, Math.max(1, deadline - Date.now()));
-    let answered = false;
-    c.once('message', (m) => { answered = true; clearTimeout(timer); m.type === 'done' ? resolve(m.res) : reject(new Error(m.error)); });
-    c.once('exit', (code) => { clearTimeout(timer); if (!answered) reject(new Error(`dawn process exited (${code})`)); });
-    c.send({ job, root: ROOT, flavor: 'webgpu', tsx: TSX });
+    const c = dawnProcess();
+    let settled = false;
+    const finish = (err, m) => {
+      if (settled) return; settled = true;
+      clearTimeout(timer); c.off('exit', onExit); c.off('message', onMsg);
+      c.jobs++;
+      if (err || job.fresh || draining || c.jobs >= DAWN_REUSE || !(m?.rssMB < DAWN_RSS_MB)) retire(c);
+      else (c.idle = setTimeout(() => retire(c), DAWN_IDLE_S * 1000)).unref();
+      err ? reject(err) : resolve({ ...m.res, dawnJobs: c.jobs, dawnRssMB: m.rssMB });
+    };
+    const timer = setTimeout(() => { retire(c); finish(new Error(`job timed out after ${JOB_TIMEOUT_MS} ms`)); }, Math.max(1, deadline - Date.now()));
+    const onExit = (code) => finish(new Error(`dawn process exited (${code}) during the job`));
+    const onMsg = (m) => (m.type === 'done' ? finish(null, m) : finish(new Error(m.error)));
+    c.once('exit', onExit); c.once('message', onMsg);
+    c.send({ job: { ...job, keepDevice: !job.fresh }, root: ROOT, tsx: TSX });
   });
   const p = dawnChain.then(run, run);
   dawnChain = p.catch(() => {});
@@ -127,7 +153,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/health') {
       const m = process.memoryUsage();
-      return send(200, { ok: true, pid: process.pid, root: ROOT, flavor: FLAVOR, pool: POOL, warm: warm.length, busy, queued: queue.length, served, draining, rssMB: Math.round(m.rss / 1048576) });
+      return send(200, { ok: true, pid: process.pid, root: ROOT, flavor: FLAVOR, pool: POOL, warm: warm.length, busy, queued: queue.length, served, draining, rssMB: Math.round(m.rss / 1048576), dawn: dawnChild ? { pid: dawnChild.pid, jobs: dawnChild.jobs } : null });
     }
     if (url.pathname === '/shutdown') { send(200, { ok: true, draining: busy + queue.length }); return shutdown(); }
     if (url.pathname === '/render') {
@@ -160,6 +186,7 @@ function shutdown() {
   const t0 = Date.now();
   const done = () => {
     if ((busy || queue.length) && Date.now() - t0 < JOB_TIMEOUT_MS) return setTimeout(done, 50);
+    if (dawnChild) retire(dawnChild);
     // only remove the socket if it is still ours (another daemon may have replaced it)
     if (!PORT) try { if (fs.statSync(SOCK).ino === sockIno) fs.unlinkSync(SOCK); } catch {}
     process.exit(0);

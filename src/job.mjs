@@ -25,7 +25,7 @@ import { createWasmRenderer } from './softwasm.mjs';
 import { createHQRenderer } from './hq.mjs';
 import { createDawnRenderer, usesTSL } from './dawn.mjs';
 import { encodePNG } from './png.mjs';
-import { prepareImages } from './node-images.mjs';
+import { prepareImages, clearPending } from './node-images.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -115,6 +115,7 @@ export async function runJob(job, THREE, TSL = null) {
   const ropts = { width: W * SS, height: H * SS, toneMapping: tm, exposure: +(job.exposure ?? 1) };
   ropts.points = job.points ?? (THREE.WebGPURenderer ? 'webgpu' : 'webgl');
   ropts.shadows = bool(job.shadows, true);
+  ropts.keep = bool(job.keepDevice, false); // dawn: keep the renderer (and its pipeline caches) for the next job
   // lazily decoded images (node-images.mjs): decode what the visible scene uses, sized for this output
   // a texture rarely covers more than half the frame at full detail; trilinear mips pick lower levels anyway
   const maxTex = +(job.maxtex ?? Math.min(2048, Math.max(256, 2 ** Math.ceil(Math.log2(Math.max(W, H) * SS)) / 2)));
@@ -146,7 +147,7 @@ export async function runJob(job, THREE, TSL = null) {
         tile++;
       }
     }
-  } finally { r.dispose?.(); }
+  } finally { r.dispose?.(); clearPending(); }
   const tRender = performance.now();
   const out = path.resolve(job.out ?? 'softrender.png');
   fs.mkdirSync(path.dirname(out), { recursive: true });
