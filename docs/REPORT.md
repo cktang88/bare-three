@@ -33,7 +33,7 @@ This report records everything we tried, with the measurements. Numbers are wall
 | approach | wall | peak memory |
 |---|---|---|
 | the game's own Playwright screenshot harness in headless Chromium | 116 s | 4.9 GB PSS (12 processes) |
-| `dawn` (three WebGPURenderer, textures) | 19 s | 2.0 GB |
+| `dawn` (three WebGPURenderer, textures) | 15 s | 1.8 GB |
 | `hq` (textures, IBL, shadows) | 6.4–6.9 s | 735–745 MB |
 | `js` (textures, Gouraud) | 7.2 s (3.9 s without textures) | 722 MB (376 MB) |
 | `wasm` (Gouraud, untextured) | 2.8 s | 435 MB |
@@ -324,7 +324,7 @@ Three reviewers read every file. Each finding was reproduced or traced before it
 | wasm | 0.21–0.27 s | 57–87 ms | 2.8–3.3 s | 435 MB (410 without textures) | no textures, no sky (Gouraud, no IBL) |
 | js | 0.78 s | 0.27 s | 7.2 s (3.9 s without textures) | 722 MB (376 MB) | textures sampled nearest, no IBL |
 | hq | 1.3–1.6 s | 0.56–0.7 s | 6.4–6.9 s | 735–745 MB (418 MB) | IBL, shadows, BatchedMesh |
-| dawn | 12.4 s | 1.9 s | 19 s | 2.0 GB | three itself; ~10 s is pipeline compilation |
+| dawn | 9.0 s | 1.5 s | 15.3 s | 1.84 GB | three itself; most of the first frame is pipeline compilation |
 
 ![](img/depot-dawn.png)
 ![](img/depot-hq.png)
@@ -334,5 +334,23 @@ How we got there:
 - **Lazy, downscaled texture decoding** (`src/node-images.mjs`). Loaders return placeholders with the size read from the file header. Before rendering, only textures of visible materials are decoded, capped at `maxtex` (half the output size, rounded to a power of two). Eager full-size decoding of the 127 2k WebPs cost 1.1 GB of pixels and 5.2 s; lazy decoding cost ~100 MB and ~1.9 s (4 at a time through sharp).
 - **hq**: 8-bit texture storage instead of float (3.75 GB → 0.74 GB), BatchedMesh support (the batched buildings were missing), shadow-map reuse between views (117 ms → 0.5 ms), first frame 10.5 s → 1.3–1.6 s.
 - **js/wasm**: per-object overhead (1.4 s per frame) went into culling, multi-material ranges and lazy shading; wasm first frame 1.7 s → 0.2 s. wasm no longer loads sharp at all (578 → 435 MB).
-- **dawn**: Float16 vertex data fix (it crashed before), CPU flip and mip chain (14.6 → 12.4 s first frame), uploaded pixels freed right after upload, the warm daemon child for repeat shots. three **r188** did not change the first frame (18.5 s on that run vs 16 s on r186, within noise).
+- **dawn**: Float16 vertex data fix (it crashed before), CPU flip and mip chain (14.6 → 12.4 s first frame), uploaded pixels freed right after upload, the game's light pool (12.4 → 9.0 s, below), the warm daemon child for repeat shots. three **r188** did not change the first frame (18.5 s on that run vs 16 s on r186, within noise).
+
+**Lights are the hidden cost of WebGPU shaders.** three's WebGPU backend compiles every visible light into every lit material's shader. The game has 24 point lights in the depot and 97 in tideway. With all 97, each pipeline took ~400 ms on lavapipe (vs ~100 ms), and tideway's first frame took **61 s at 3.2 GB**.
+- The game never renders them all: `render/LightPool.js` copies the 8 most relevant lit lights in or near the view into 8 fixed physical lights each frame. The scene module now does the same (`FPS_LIGHTS=8`, the default; `all` to disable). Tideway's first frame drops to **11.3 s**, its second view from 15.5 s to **0.14 s** (the light set, and so every shader, stays the same), and peak memory to **1.84 GB**.
+- For any scene, dawn now hides point and spot lights whose range sphere misses the view frustum. This is exact (bit-identical on tideway), but it changes the light set from view to view, which forces recompiles. So it only applies above 16 ranged lights (`BARE_THREE_CULL_LIGHTS`). With the pool, the culling cost the second view 5 s.
+- three's `DynamicLighting` addon (lights in uniform arrays and a loop, so shader size no longer depends on light count) compiled tideway 6× faster and matched exactly on small test scenes, but rendered tideway's hall 23/255 darker for a reason we did not find. Not used.
+
+**All six maps** (480×270, 2 views; level build 1.5–7 s included; hq wall and peak RSS, wasm/js total job time):
+
+| map | point lights | wasm | js | hq | dawn |
+|---|---|---|---|---|---|
+| depot (640×360) | 24 | 2.8 s | 7.2 s | 6.5 s, 737 MB | 15.3 s, 1.84 GB |
+| orchard | | 2.7 s | 3.7 s | 5.1 s, 465 MB | |
+| keel | | 2.3 s | 3.3 s | 3.8 s, 390 MB | |
+| caldera | | 2.2 s | 3.6 s | 4.4 s, 426 MB | |
+| saffron | | 2.6 s | 4.0 s | 4.8 s, 449 MB (canvas signs with @napi-rs/canvas) | |
+| tideway | 97 | 7.1 s | 9.8 s | 10.4 s, 700 MB | 18.5 s, 1.84 GB (was 69 s, 3.2 GB) |
+
+Every map renders on every CPU backend. Canvas-2D textures (saffron's banners and rugs) need `@napi-rs/canvas`. Without it they are blank, which is what showed up as white rectangles.
 

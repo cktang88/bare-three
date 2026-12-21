@@ -13,7 +13,7 @@ second and well under 100 MB, with three's own WebGPURenderer (Dawn, exact, TSL)
 
 Times are per-process wall time from spawn to exit, measured on a 4-vCPU Xeon with Node 22 at 768×432 per tile (the hard scene at 512×384). Under shared load the numbers move by ±30%.
 
-**A real game level** (the 3d-fps Depot map: BatchedMesh, 127 WebP textures, HDR, shadows; 2 views at 640×360): the game's own Chromium screenshot harness takes **116 s and 4.9 GB**. bare-three takes **2.8 s / 435 MB** (wasm), **6.5 s / 740 MB** (hq) or **19 s / 2 GB** (dawn, exact). Details in [REPORT §8](docs/REPORT.md#8-a-real-game-the-3d-fps-depot-map).
+**A real game level** (the 3d-fps Depot map: BatchedMesh, 127 WebP textures, HDR, shadows; 2 views at 640×360): the game's own Chromium screenshot harness takes **116 s and 4.9 GB**. bare-three takes **2.8 s / 435 MB** (wasm), **6.5 s / 740 MB** (hq) or **15 s / 1.8 GB** (dawn, exact). Details in [REPORT §8](docs/REPORT.md#8-a-real-game-the-3d-fps-depot-map).
 
 - [docs/REPORT.md](docs/REPORT.md) covers everything we measured and tried.
 - [docs/FEATURES.md](docs/FEATURES.md) lists what each backend supports and how it differs from a real browser.
@@ -75,7 +75,7 @@ export default async (THREE, TSL) => {
 - `THREE` is `three/webgpu` by default; pass `--three=core` for plain `three`.
 - `TSL` is `three/tsl`, or null.
 - Imports inside the module resolve from the module's own location, so scenes can import game code. `.ts`/`.mts` scenes work when the project has tsx.
-- three's loaders work without a DOM: `TextureLoader`, `GLTFLoader` (embedded and external images), `HDRLoader`, `OBJLoader`, … read local files. Relative URLs resolve against the caller's cwd, then the scene's folder. PNG is decoded built in; JPEG/WebP/AVIF need `sharp` in the scene's project (without it they render grey). Textures are decoded lazily, only when a visible material uses them, and downscaled to `maxtex`.
+- three's loaders work without a DOM: `TextureLoader`, `GLTFLoader` (embedded and external images), `HDRLoader`, `OBJLoader`, … read local files. Relative URLs resolve against the caller's cwd, then the scene's folder. PNG is decoded built in; JPEG/WebP/AVIF need `sharp` in the scene's project (without it they render grey). `CanvasTexture` and `document.createElement("canvas")` draw for real with the optional `@napi-rs/canvas`; without it they are blank. Textures are decoded lazily, only when a visible material uses them, and downscaled to `maxtex`.
 - `options` in the returned object sets job defaults (`{ scene, camera, options: { w: 960, tm: 'aces' } }`).
 - A full game level as a scene module: [bench/scenes/external/fps-depot.mjs](bench/scenes/external/fps-depot.mjs).
 
@@ -139,6 +139,7 @@ GET  /health      POST /shutdown
 | `BARE_THREE_DAWN_REUSE`, `BARE_THREE_DAWN_RSS_MB`, `BARE_THREE_DAWN_IDLE` | 12 jobs, 1024 MB, 60 s for the dawn child |
 | `BARE_THREE_QUEUE` | 64 queued jobs, then 503 |
 | `BARE_THREE_MAX_MPX` | 64 megapixels per job (tiles × w × h × ss²) |
+| `BARE_THREE_CULL_LIGHTS` | 16: dawn hides ranged point/spot lights outside the view only above this many lights |
 | `BARE_THREE_SOCK` / `--sock`, `BARE_THREE_PORT` / `--port` | socket path, or a TCP port instead |
 
 ## The dawn backend and Vulkan on a CPU

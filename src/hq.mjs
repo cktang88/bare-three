@@ -22,7 +22,7 @@
 //
 // Not modelled: TSL node graphs (colorNode etc. fall back to the classic properties), point-light shadows,
 // RectAreaLight (approximated as a point light), sheen, iridescence, anisotropy, dispersion, clipping planes,
-// post-processing, BatchedMesh (skipped). See docs/FEATURES.md.
+// post-processing. See docs/FEATURES.md.
 import { getSampler, uvTransform, getEnvironment, SRGB_TO_LINEAR } from './texture.mjs';
 
 const INV_PI = 1 / Math.PI;

@@ -74,7 +74,7 @@ Versions: three r186 and r188 are tested (Dawn references for both in `test/ref/
 | Mipmaps / filtering | — | ❌ (nearest texel, level 0) | ✅ trilinear | ✅ |
 | Formats: RGBA8 / sRGB, Red, RG, half and float data | — | RGBA8, float | ✅ | ✅ |
 | Compressed textures (KTX2, Basis) | ❌ | ❌ | ❌ | ✅ if the scene transcodes them |
-| CanvasTexture / 2D canvas drawing | ❌ | ❌ | ❌ | ❌ (no canvas in Node) |
+| CanvasTexture / 2D canvas drawing | ❌ (base colour only) | ✅ with `@napi-rs/canvas` | ✅ with `@napi-rs/canvas` | ✅ with `@napi-rs/canvas` |
 | VideoTexture | ❌ | ❌ | ❌ | ❌ |
 
 ### Lights, shadows and environment
@@ -114,7 +114,7 @@ These apply to **every** backend, dawn included, unless noted otherwise.
   - `FileLoader` reads local paths, `file:` and `blob:` URLs, so `GLTFLoader` (embedded and external images), `HDRLoader`/`RGBELoader` and `OBJLoader` work on local files.
   - Relative URLs resolve against the caller's cwd, then the scene's folder. In a browser they would resolve against the page.
   - **Decoding is lazy and downscaled.** Only textures used by visible materials are decoded, right before rendering. They are capped at `maxtex` (default: half the output's longest side, rounded up to a power of two, between 256 and 2048). A 640×360 shot never decodes 4k textures. Set `maxtex=4096` if you need texel-exact close-ups.
-  - Canvas-2D textures (text, procedural signage) stay blank.
+  - `document.createElement('canvas')` and `OffscreenCanvas` get a real 2D context (Skia) when `@napi-rs/canvas` is installed in the scene's project or in bare-three; CanvasTextures are snapshotted right before rendering. Without it, canvases draw nothing (a stub context, so scenes still load).
 - **Animation time.** There is no real clock. Drive state from the scene module's `frames: [{ t, before(t) }]` (call `mixer.setTime(t)`, set uniforms, move bones), not from `requestAnimationFrame`. dawn has a 16 ms `setTimeout` rAF polyfill only so three's internals don't crash.
 - **devicePixelRatio is 1** and the canvas is fake. Use `w`/`h`/`ss` for size and quality.
 - **Lighting scale** matches three's physically based units (`useLegacyLights` is gone since r165). Old scenes tuned for legacy intensities look dark everywhere, including in the browser.
@@ -129,6 +129,7 @@ These apply to **every** backend, dawn included, unless noted otherwise.
 - **Textures we decoded** are uploaded as data textures with a CPU-built mip chain and rows pre-flipped. three r186 would otherwise run two render passes per mip level to flip them on the GPU, plus one per level for mips; that saved 2+ s on the depot level.
 - **Memory.** Dawn plus lavapipe costs 250–400 MB for small scenes and up to ~2 GB on a full game level, and only process exit gives it back. The daemon runs dawn in one child process at a time. It recycles the child above `BARE_THREE_DAWN_RSS_MB` (1024) or after `BARE_THREE_DAWN_REUSE` (12) jobs, and the child exits after `BARE_THREE_DAWN_IDLE` (60 s) idle.
 - **r186:** `renderer.init()` starts a frame loop that resets `renderer.info` every tick; bare-three stops it. **r188:** bare-three sets `frameAutoUpdate = false` and calls `updateFrame()` per render.
+- **Lights cost compile time.** three's WebGPU backend compiles every visible light into every lit shader; ~100 point lights made each pipeline 4× slower (tideway: 61 s first frame). Above 16 ranged point/spot lights (`BARE_THREE_CULL_LIGHTS`), dawn hides the ones whose range misses the view, which is exact. Games usually keep a small fixed pool of physical lights; do that in your scene module too (see the fps scene's `FPS_LIGHTS`), so every view reuses the same shaders.
 - `BARE_THREE_DAWN_FLAGS` passes Dawn toggles, e.g. `enable-dawn-features=skip_validation`. None helped measurably.
 - lavapipe prints `maxDynamicUniformBuffersPerPipelineLayout artificially reduced` warnings; they are harmless.
 
