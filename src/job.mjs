@@ -6,27 +6,25 @@
 //   w, h        output size per tile (default 512x384)
 //   ss          supersampling factor for antialiasing (default 1; 2 = 4 samples/pixel)
 //   tm          'none' (default, matches tools/lightrender render targets) or 'aces' (the game's tone mapping)
-//   backend     'hq' (default: deferred per-pixel PBR, IBL, shadows, textures, transmission, lines/points),
-//               'wasm' (fastest: Gouraud, untextured, Rust/WASM SIMD) or 'js' (Gouraud with textures)
+//   backend     'auto' (default): 'dawn' when a material carries TSL nodes (colorNode, positionNode, ...) and the
+//               optional `webgpu` package is installed, else 'hq'.
+//               'hq'   deferred per-pixel PBR, IBL, shadows, textures, transmission, lines/points (CPU, JS)
+//               'wasm' fastest preview: Gouraud, untextured, Rust/WASM SIMD
+//               'js'   Gouraud with textures (JS)
+//               'dawn' three's real WebGPURenderer on Dawn + SwiftShader/lavapipe: exact, TSL, heavy
 //   orbit       N > 0: render N views around the scene's bounding box for every frame
 //   elev        orbit elevation in degrees (default 30)
 //   cols        tiles per row in the output sheet (default: one row up to 4 tiles)
 import { createSoftRenderer } from './softrender.mjs';
 import { createWasmRenderer } from './softwasm.mjs';
 import { createHQRenderer } from './hq.mjs';
+import { createDawnRenderer, usesTSL } from './dawn.mjs';
 import { encodePNG } from './png.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-function usesTextures(scene) {
-  let found = false;
-  scene.traverse((o) => {
-    if (!o.isMesh) return;
-    for (const m of Array.isArray(o.material) ? o.material : [o.material]) if (m?.map?.image?.data) found = true;
-  });
-  return found;
-}
+async function hasDawn() { try { await import('webgpu'); return true; } catch { return false; } }
 
 /** Camera views around the visible meshes' bounding box. Flat meshes (ground planes) are ignored for the
  * fit unless everything is flat, so the subject fills the frame. Set userData.orbitIgnore to skip others. */
@@ -70,10 +68,11 @@ export async function runJob(job, THREE, TSL = null) {
   const { scene, camera, frames } = await mod.default(THREE, TSL);
   const tLoad = performance.now();
   if (camera.aspect !== undefined && job.keepAspect !== true) { camera.aspect = W / H; camera.updateProjectionMatrix(); }
-  const backend = job.backend && job.backend !== 'auto' ? job.backend : 'hq';
+  let backend = job.backend && job.backend !== 'auto' ? job.backend : 'hq', autoReason = null;
+  if (!job.backend || job.backend === 'auto') { const tsl = usesTSL(scene); if (tsl && await hasDawn()) { backend = 'dawn'; autoReason = `TSL node ${tsl}`; } }
   const ropts = { width: W * SS, height: H * SS, toneMapping: job.tm ?? 'none', exposure: +(job.exposure ?? 1) };
   ropts.shadows = job.shadows !== undefined ? job.shadows !== '0' && job.shadows !== false : true;
-  const r = backend === 'js' ? createSoftRenderer(ropts) : backend === 'wasm' ? await createWasmRenderer(ropts) : createHQRenderer(ropts);
+  const r = backend === 'js' ? createSoftRenderer(ropts) : backend === 'wasm' ? await createWasmRenderer(ropts) : backend === 'dawn' ? await createDawnRenderer(THREE, ropts) : createHQRenderer(ropts);
   const list = frames ?? [{ t: 0 }];
   const views = +(job.orbit ?? 0) > 0 ? orbitViews(THREE, scene, camera, +job.orbit, +(job.elev ?? 30)) : [null];
   const tiles = list.length * views.length;
@@ -85,7 +84,7 @@ export async function runJob(job, THREE, TSL = null) {
     f.before?.(f.t);
     for (const view of views) {
       view?.();
-      const px = r.render(scene, camera);
+      const px = await r.render(scene, camera);
       times.push(+r.stats.ms.toFixed(1)); tris = r.stats.triangles;
       const ox = (tile % cols) * W, oy = Math.floor(tile / cols) * H, k = 1 / (SS * SS);
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
@@ -97,12 +96,13 @@ export async function runJob(job, THREE, TSL = null) {
       tile++;
     }
   }
+  r.dispose?.();
   const tRender = performance.now();
   const out = path.resolve(job.out ?? 'softrender.png');
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, encodePNG(sheet, SW, H * rows));
   return {
-    out, width: SW, height: H * rows, tiles, backend, triangles: tris,
+    out, width: SW, height: H * rows, tiles, backend, ...(autoReason ? { autoReason } : {}), triangles: tris,
     ms: { load: Math.round(tLoad - t0), frames: times, png: Math.round(performance.now() - tRender), total: Math.round(performance.now() - t0) },
   };
 }

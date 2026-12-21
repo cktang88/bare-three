@@ -12,3 +12,4 @@ const TSL = flags.three === 'webgpu' ? await import('three/tsl') : null;
 const res = await runJob({ scene, out, w, h, ...flags }, THREE, TSL);
 const mem = process.memoryUsage();
 console.log(JSON.stringify({ ...res, rssMB: Math.round(mem.rss / 1048576) }));
+process.exit(0); // the dawn backend keeps native handles alive
