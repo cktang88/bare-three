@@ -35,3 +35,15 @@ for (const backend of ['hq', 'js']) {
     } finally { fs.rmSync(out, { force: true }); }
   });
 }
+
+const lod = new URL('./scenes/lod.mjs', import.meta.url).pathname;
+for (const backend of ['hq', 'js', 'wasm']) {
+  test(`${backend}: LOD shows only the level for the camera distance`, async () => {
+    const out = path.join(os.tmpdir(), `bare-three-lod-${backend}-${process.pid}.png`);
+    try {
+      await runJob({ scene: lod, out, w: 16, h: 16, backend }, THREE);
+      const img = await decodeImage(fs.readFileSync(out));
+      assert.deepEqual(Array.from(img.data.slice((8 * 16 + 8) * 4, (8 * 16 + 8) * 4 + 3)), [0, 255, 0]);
+    } finally { fs.rmSync(out, { force: true }); }
+  });
+}

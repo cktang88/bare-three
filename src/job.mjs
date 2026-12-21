@@ -138,6 +138,8 @@ export async function runJob(job, THREE, TSL = null) {
       for (const view of views) {
         view?.();
         widenHalfFloats(scene, THREE);
+        // three's renderers pick LOD levels while projecting; the CPU backends don't, so do it here (harmless for dawn)
+        camera.updateMatrixWorld(); scene.traverse((o) => { if (o.isLOD && o.autoUpdate) o.update(camera); });
         const px = await r.render(scene, camera);
         times.push(+r.stats.ms.toFixed(1)); tris = r.stats.triangles;
         const ox = (tile % cols) * W, oy = Math.floor(tile / cols) * H;
