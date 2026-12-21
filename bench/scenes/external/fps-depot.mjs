@@ -80,6 +80,42 @@ export default async (THREE) => {
   // depot has no entry in MapViews: use the camera spots of the game's static_batch QA test
   const depot = [['yard', 0, 0, 20, -6.1, 2.0, 0.6], ['hall', 2, 0, -8, -2.45, 2.25, 0.95]];
   const list = (views[mapId] ?? depot).filter((v, i) => (want.length ? want.includes(v[0]) : i < 2));
+  // The game never renders its ~25-100 point lights at once: render/LightPool.js copies the 8 most relevant lit
+  // lights in or near the view into 8 physical lights each frame (and the shader loop stays 8 long). Do the same
+  // selection here (FPS_LIGHTS=<n>, or all): with all 97 lights of tideway, every WebGPU pipeline is ~4x bigger and
+  // dawn's first frame takes 60 s instead of ~10 s. (The game's baked-lamp encoding needs its WebGL shader patches,
+  // so lamps keep their plain values here.)
+  const poolN = process.env.FPS_LIGHTS === 'all' ? Infinity : +(process.env.FPS_LIGHTS ?? 8);
+  const logical = []; scene.traverse((o) => { if (o.isPointLight) logical.push(o); });
+  const pool = [];
+  if (poolN < logical.length) {
+    // fixed physical lights, as the game's pool: the light set (and so every shader) is the same for every view
+    for (let i = 0; i < poolN; i++) { const l = new THREE.PointLight(0xffffff, 0, 1, 2); l.castShadow = false; scene.add(l); pool.push(l); }
+  }
+  const fr = new THREE.Frustum(), m4 = new THREE.Matrix4(), sph = new THREE.Sphere(), wp = new THREE.Vector3();
+  const visibleChain = (o) => { for (let p = o.parent; p; p = p.parent) if (!p.visible) return false; return true; };
+  function selectLights() {
+    if (!pool.length) return;
+    fr.setFromProjectionMatrix(m4.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    const cands = [];
+    for (const l of logical) {
+      l.visible = true;
+      if (!(l.intensity > 0) || !visibleChain(l)) continue;
+      const p = l.getWorldPosition(wp).clone(), range = l.distance > 0 ? l.distance : 1e4;
+      if (!fr.intersectsSphere(sph.set(p, range + 2))) continue;
+      const d = p.distanceTo(camera.position);
+      if (l.distance > 0 && d > range + 40) continue;
+      cands.push({ l, p, score: Math.max(0, d - range * 0.5) - Math.min(30, l.intensity) * 0.05 });
+    }
+    for (const l of logical) l.visible = false;
+    cands.sort((a, b) => a.score - b.score);
+    pool.forEach((L, i) => {
+      const c = cands[i];
+      if (!c) { L.intensity = 0; return; }
+      L.color.copy(c.l.color); L.intensity = c.l.intensity; L.distance = c.l.distance; L.decay = c.l.decay; L.position.copy(c.p);
+    });
+    scene.updateMatrixWorld();
+  }
   const frames = list.map((v) => ({
     t: v[0],
     before() {
@@ -87,6 +123,7 @@ export default async (THREE) => {
       camera.position.set(p.pos[0], p.pos[1] + 1.65, p.pos[2]);
       camera.rotation.set(p.pitch, p.yaw, 0, 'YXZ');
       camera.updateMatrixWorld();
+      selectLights();
     },
   }));
   return { scene, camera, frames, options: { shadows: true } };

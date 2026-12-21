@@ -94,8 +94,14 @@ export async function createDawnRenderer(THREE, opts) {
       renderer.updateFrame?.();
       prepareForWebGPU(scene, THREE);
       if (opts.keep) seen.add(scene);
+      // three's WebGPU backend compiles every visible light into every lit material's shader: a level with ~100
+      // point lights makes each pipeline ~4x bigger and slower to compile. A point/spot light whose range sphere
+      // misses the view frustum lights no visible pixel, so hide it for this render (same image). Only when the
+      // scene has more than BARE_THREE_CULL_LIGHTS (16) ranged point/spot lights.
+      const hidden = opts.cullLights === false ? [] : cullLights(scene, camera, THREE);
+      stats.lightsCulled = hidden.length;
       renderer.setRenderTarget(rt);
-      renderer.render(scene, camera);
+      try { renderer.render(scene, camera); } finally { for (const o of hidden) o.visible = true; }
       stats.triangles = renderer.info.render.triangles;
       freeUploaded(renderer);
       const px = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, W, H);
@@ -134,6 +140,24 @@ export async function createDawnRenderer(THREE, opts) {
 }
 
 function destroy(renderer) { const dev = renderer.backend?.device; renderer.dispose(); dev?.destroy?.(); }
+
+let CL = null;
+const CULL_MIN_LIGHTS = +(process.env.BARE_THREE_CULL_LIGHTS ?? 16);
+/** Point/spot lights with a finite range (distance > 0) whose range sphere is outside the camera frustum. */
+function cullLights(scene, camera, THREE) {
+  CL ??= { f: new THREE.Frustum(), m: new THREE.Matrix4(), s: new THREE.Sphere(), v: new THREE.Vector3() };
+  scene.updateMatrixWorld(); if (!camera.parent) camera.updateMatrixWorld();
+  CL.m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  CL.f.setFromProjectionMatrix(CL.m, camera.coordinateSystem, camera.reversedDepth);
+  const lights = [];
+  scene.traverseVisible((o) => { if ((o.isPointLight || o.isSpotLight) && o.distance > 0) lights.push(o); });
+  // only worth it with many lights: culling changes the light set (and so the shaders) from view to view, which
+  // would defeat scenes that keep a small fixed set of lights on purpose (light pools, as games do)
+  if (lights.length <= CULL_MIN_LIGHTS) return [];
+  const out = lights.filter((o) => !CL.f.intersectsSphere(CL.s.set(o.getWorldPosition(CL.v), o.distance)));
+  for (const o of out) o.visible = false;
+  return out;
+}
 
 const prepared = new WeakSet();
 const widened = new WeakSet();
