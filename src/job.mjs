@@ -6,12 +6,14 @@
 //   w, h        output size per tile (default 512x384)
 //   ss          supersampling factor for antialiasing (default 1; 2 = 4 samples/pixel)
 //   tm          'none' (default, matches tools/lightrender render targets) or 'aces' (the game's tone mapping)
-//   backend     'auto' (default: wasm unless a material samples a texture), 'wasm' or 'js'
+//   backend     'hq' (default: deferred per-pixel PBR, IBL, shadows, textures, transmission, lines/points),
+//               'wasm' (fastest: Gouraud, untextured, Rust/WASM SIMD) or 'js' (Gouraud with textures)
 //   orbit       N > 0: render N views around the scene's bounding box for every frame
 //   elev        orbit elevation in degrees (default 30)
 //   cols        tiles per row in the output sheet (default: one row up to 4 tiles)
 import { createSoftRenderer } from './softrender.mjs';
 import { createWasmRenderer } from './softwasm.mjs';
+import { createHQRenderer } from './hq.mjs';
 import { encodePNG } from './png.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -68,9 +70,10 @@ export async function runJob(job, THREE, TSL = null) {
   const { scene, camera, frames } = await mod.default(THREE, TSL);
   const tLoad = performance.now();
   if (camera.aspect !== undefined && job.keepAspect !== true) { camera.aspect = W / H; camera.updateProjectionMatrix(); }
-  const backend = job.backend && job.backend !== 'auto' ? job.backend : usesTextures(scene) ? 'js' : 'wasm';
+  const backend = job.backend && job.backend !== 'auto' ? job.backend : 'hq';
   const ropts = { width: W * SS, height: H * SS, toneMapping: job.tm ?? 'none', exposure: +(job.exposure ?? 1) };
-  const r = backend === 'js' ? createSoftRenderer(ropts) : await createWasmRenderer(ropts);
+  ropts.shadows = job.shadows !== undefined ? job.shadows !== '0' && job.shadows !== false : true;
+  const r = backend === 'js' ? createSoftRenderer(ropts) : backend === 'wasm' ? await createWasmRenderer(ropts) : createHQRenderer(ropts);
   const list = frames ?? [{ t: 0 }];
   const views = +(job.orbit ?? 0) > 0 ? orbitViews(THREE, scene, camera, +job.orbit, +(job.elev ?? 30)) : [null];
   const tiles = list.length * views.length;

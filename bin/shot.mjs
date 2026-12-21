@@ -8,6 +8,7 @@ for (const a of process.argv.slice(2)) { const m = /^--([\w-]+)=(.*)$/.exec(a); 
 const [scene, out = 'out.png', w = '512', h = '384'] = pos;
 if (!scene) { console.error('usage: shot.mjs <scene-module> <out.png> [W] [H] [--ss=N] [--tm=none|aces] [--backend=auto|js|wasm] [--orbit=N] [--three=core|webgpu]'); process.exit(2); }
 const THREE = await import(flags.three === 'webgpu' ? 'three/webgpu' : 'three');
-const res = await runJob({ scene, out, w, h, ...flags }, THREE);
+const TSL = flags.three === 'webgpu' ? await import('three/tsl') : null;
+const res = await runJob({ scene, out, w, h, ...flags }, THREE, TSL);
 const mem = process.memoryUsage();
 console.log(JSON.stringify({ ...res, rssMB: Math.round(mem.rss / 1048576) }));
