@@ -1,0 +1,222 @@
+{
+  "knots100k/dawn": {
+    "out": "/home/user/bare-three/docs/img/knots100k-dawn.png",
+    "width": 2304,
+    "height": 432,
+    "tiles": 3,
+    "backend": "dawn",
+    "triangles": 0,
+    "ms": {
+      "load": 11,
+      "frames": [
+        234,
+        112.2,
+        113.5
+      ],
+      "png": 38,
+      "total": 586
+    },
+    "rssMB": 202
+  },
+  "knots100k/hq": {
+    "out": "/home/user/bare-three/docs/img/knots100k-hq.png",
+    "width": 2304,
+    "height": 432,
+    "tiles": 3,
+    "backend": "hq",
+    "triangles": 94491,
+    "ms": {
+      "load": 11,
+      "frames": [
+        299,
+        255.4,
+        186.4
+      ],
+      "png": 35,
+      "total": 834
+    },
+    "rssMB": 105
+  },
+  "knots100k/js": {
+    "out": "/home/user/bare-three/docs/img/knots100k-js.png",
+    "width": 2304,
+    "height": 432,
+    "tiles": 3,
+    "backend": "js",
+    "triangles": 192002,
+    "ms": {
+      "load": 10,
+      "frames": [
+        111.3,
+        53.3,
+        36.5
+      ],
+      "png": 36,
+      "total": 292
+    },
+    "rssMB": 99
+  },
+  "knots100k/wasm": {
+    "out": "/home/user/bare-three/docs/img/knots100k-wasm.png",
+    "width": 2304,
+    "height": 432,
+    "tiles": 3,
+    "backend": "wasm",
+    "triangles": 192002,
+    "ms": {
+      "load": 13,
+      "frames": [
+        24.1,
+        19.2,
+        19.3
+      ],
+      "png": 37,
+      "total": 161
+    },
+    "rssMB": 90
+  },
+  "features/dawn": {
+    "out": "/home/user/bare-three/docs/img/features-dawn.png",
+    "width": 768,
+    "height": 432,
+    "tiles": 1,
+    "backend": "dawn",
+    "triangles": 0,
+    "ms": {
+      "load": 27,
+      "frames": [
+        2654.7
+      ],
+      "png": 14,
+      "total": 2729
+    },
+    "rssMB": 314
+  },
+  "features/hq": {
+    "out": "/home/user/bare-three/docs/img/features-hq.png",
+    "width": 768,
+    "height": 432,
+    "tiles": 1,
+    "backend": "hq",
+    "triangles": 5186,
+    "ms": {
+      "load": 24,
+      "frames": [
+        499.5
+      ],
+      "png": 13,
+      "total": 547
+    },
+    "rssMB": 104
+  },
+  "features/js": {
+    "out": "/home/user/bare-three/docs/img/features-js.png",
+    "width": 768,
+    "height": 432,
+    "tiles": 1,
+    "backend": "js",
+    "triangles": 10688,
+    "ms": {
+      "load": 23,
+      "frames": [
+        50.8
+      ],
+      "png": 13,
+      "total": 98
+    },
+    "rssMB": 79
+  },
+  "features/wasm": {
+    "out": "/home/user/bare-three/docs/img/features-wasm.png",
+    "width": 768,
+    "height": 432,
+    "tiles": 1,
+    "backend": "wasm",
+    "triangles": 10688,
+    "ms": {
+      "load": 24,
+      "frames": [
+        10.4
+      ],
+      "png": 12,
+      "total": 60
+    },
+    "rssMB": 85
+  },
+  "hard/dawn": {
+    "out": "/home/user/bare-three/docs/img/hard-dawn.png",
+    "width": 1536,
+    "height": 384,
+    "tiles": 3,
+    "backend": "dawn",
+    "triangles": 0,
+    "ms": {
+      "load": 65,
+      "frames": [
+        1426.3,
+        178.7,
+        177.6
+      ],
+      "png": 53,
+      "total": 1971
+    },
+    "rssMB": 295
+  },
+  "hard/hq": {
+    "out": "/home/user/bare-three/docs/img/hard-hq.png",
+    "width": 1536,
+    "height": 384,
+    "tiles": 3,
+    "backend": "hq",
+    "triangles": 37024,
+    "ms": {
+      "load": 70,
+      "frames": [
+        576.5,
+        305.6,
+        342.9
+      ],
+      "png": 53,
+      "total": 1390
+    },
+    "rssMB": 130
+  },
+  "hard/js": {
+    "out": "/home/user/bare-three/docs/img/hard-js.png",
+    "width": 1536,
+    "height": 384,
+    "tiles": 3,
+    "backend": "js",
+    "triangles": 77314,
+    "ms": {
+      "load": 70,
+      "frames": [
+        130.5,
+        57,
+        40.8
+      ],
+      "png": 36,
+      "total": 375
+    },
+    "rssMB": 102
+  },
+  "hard/wasm": {
+    "out": "/home/user/bare-three/docs/img/hard-wasm.png",
+    "width": 1536,
+    "height": 384,
+    "tiles": 3,
+    "backend": "wasm",
+    "triangles": 77314,
+    "ms": {
+      "load": 62,
+      "frames": [
+        18.4,
+        12.6,
+        13.1
+      ],
+      "png": 22,
+      "total": 167
+    },
+    "rssMB": 96
+  }
+}

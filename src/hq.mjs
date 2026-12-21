@@ -85,7 +85,9 @@ const VS = 18, NATTR = 14; // attributes 4..17 are interpolated perspective-corr
 
 export function createHQRenderer(opts) {
   const W = opts.width | 0, H = opts.height | 0, N = W * H;
-  const state = { toneMapping: opts.toneMapping ?? 'none', exposure: opts.exposure ?? 1, shadows: opts.shadows ?? true, shadowMax: opts.shadowMax ?? 1024 };
+  // points: 'webgpu' draws 1px points like three's WebGPURenderer (PointsMaterial.size is ignored there);
+  // 'webgl' honours size / sizeAttenuation like WebGLRenderer.
+  const state = { toneMapping: opts.toneMapping ?? 'none', exposure: opts.exposure ?? 1, shadows: opts.shadows ?? true, shadowMax: opts.shadowMax ?? 1024, points: opts.points ?? 'webgpu' };
   // G-buffer
   const depth = new Float32Array(N), gN = new Float32Array(N * 3), gA = new Float32Array(N * 3), gR = new Float32Array(N * 3), gM = new Uint16Array(N);
   let gE = null; // emissive, allocated when a material emits
@@ -609,7 +611,7 @@ export function createHQRenderer(opts) {
   }
   function drawPoints(o, mat) {
     const geo = o.geometry, P = view(geo.attributes.position), Cv = mat.vcol ? view(geo.attributes.color) : null; if (!P) return;
-    const n = geo.attributes.position.count, m = mul4(VP, o.matrixWorld.elements), size = mat.m.size ?? 1, atten = mat.m.sizeAttenuation !== false;
+    const n = geo.attributes.position.count, m = mul4(VP, o.matrixWorld.elements), webgpu = state.points === 'webgpu', size = webgpu ? 1 : mat.m.size ?? 1, atten = !webgpu && mat.m.sizeAttenuation !== false;
     for (let i = 0; i < n; i++) {
       const j = i * P.stride + P.off, x = P.arr[j] * P.scale, y = P.arr[j + 1] * P.scale, z = P.arr[j + 2] * P.scale;
       const cw = m[3] * x + m[7] * y + m[11] * z + m[15]; if (cw <= 0) continue;
@@ -652,6 +654,7 @@ export function createHQRenderer(opts) {
       for (const m of list) {
         if (!m || m.visible === false) continue;
         if (o.isLine) { lines.push({ o, m }); continue; }
+        if (o.isSprite) { const e = o.matrixWorld.elements; blended.push({ o, m, z: VP[2] * e[12] + VP[6] * e[13] + VP[10] * e[14] + VP[14], ro: o.renderOrder || 0, sprite: true }); continue; }
         if (o.isPoints) { points.push({ o, m }); continue; }
         if (!o.isMesh) continue;
         const e = o.matrixWorld.elements;
@@ -707,8 +710,9 @@ export function createHQRenderer(opts) {
     if (blended.length) {
       blended.sort((a, b) => a.ro - b.ro || b.z - a.z);
       const opaqueHDR = blended.some((b) => (b.m.transmission ?? 0) > 0) ? hdr.slice() : null;
-      for (const { o, m } of blended) {
+      for (const { o, m, sprite } of blended) {
         stats.meshes++;
+        if (sprite) { drawSprite(o, materialEntry(m), camera); continue; }
         const inst = o.isInstancedMesh ? instanceMatrices(o) : [o.matrixWorld.elements];
         for (const w of inst) {
           const mat = materialEntry(m);
@@ -798,6 +802,32 @@ export function createHQRenderer(opts) {
     pendingWire.push({ o: fake, mat });
   }
   const pendingWire = [];
+
+  // Sprite: a camera-facing quad built like three's sprite vertex shader (center, rotation, sizeAttenuation)
+  const SPRITE_IDX = { array: new Uint16Array([0, 1, 2, 0, 2, 3]), count: 6 };
+  function drawSprite(o, mat, camera) {
+    const mw = o.matrixWorld.elements, V = camera.matrixWorldInverse.elements, IV = camera.matrixWorld.elements;
+    const mv = [V[0] * mw[12] + V[4] * mw[13] + V[8] * mw[14] + V[12], V[1] * mw[12] + V[5] * mw[13] + V[9] * mw[14] + V[13], V[2] * mw[12] + V[6] * mw[13] + V[10] * mw[14] + V[14]];
+    let sx = Math.hypot(mw[0], mw[1], mw[2]), sy = Math.hypot(mw[4], mw[5], mw[6]);
+    if (mat.m.sizeAttenuation === false && camera.isPerspectiveCamera) { sx *= -mv[2]; sy *= -mv[2]; }
+    const rot = mat.m.rotation ?? 0, cr = Math.cos(rot), sr = Math.sin(rot), cx = o.center?.x ?? 0.5, cy = o.center?.y ?? 0.5;
+    const corners = [[-0.5, -0.5, 0, 0], [0.5, -0.5, 1, 0], [0.5, 0.5, 1, 1], [-0.5, 0.5, 0, 1]];
+    ensure(4);
+    for (let k = 0; k < 4; k++) {
+      const [px0, py0, u, v] = corners[k], ax = (px0 - (cx - 0.5)) * sx, ay = (py0 - (cy - 0.5)) * sy;
+      const vx = mv[0] + cr * ax - sr * ay, vy = mv[1] + sr * ax + cr * ay, vz = mv[2];
+      const wx = IV[0] * vx + IV[4] * vy + IV[8] * vz + IV[12], wy = IV[1] * vx + IV[5] * vy + IV[9] * vz + IV[13], wz = IV[2] * vx + IV[6] * vy + IV[10] * vz + IV[14];
+      const b = k * VS, m = VP;
+      VB[b] = m[0] * wx + m[4] * wy + m[8] * wz + m[12]; VB[b + 1] = m[1] * wx + m[5] * wy + m[9] * wz + m[13]; VB[b + 2] = m[2] * wx + m[6] * wy + m[10] * wz + m[14]; VB[b + 3] = m[3] * wx + m[7] * wy + m[11] * wz + m[15];
+      VB[b + 4] = 0; VB[b + 5] = 0; VB[b + 6] = 1; VB[b + 7] = VB[b + 9] = u; VB[b + 8] = VB[b + 10] = v;
+      VB[b + 11] = VB[b + 12] = VB[b + 13] = VB[b + 14] = 1; VB[b + 15] = wx; VB[b + 16] = wy; VB[b + 17] = wz;
+    }
+    mat.side = 2; mat.kind = 'unlit';
+    o._bt_det = 1;
+    const fake = { geometry: { attributes: { position: { count: 4 } }, index: SPRITE_IDX, groups: [], drawRange: { start: 0, count: Infinity } }, material: mat.m, _bt_det: 1 };
+    fwdSrc = null;
+    forEachTriangle(fake, mat, fwdRaster);
+  }
 
   return { render, width: W, height: H, stats, state, get color() { return out8; }, depth };
 }

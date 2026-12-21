@@ -71,6 +71,7 @@ export async function runJob(job, THREE, TSL = null) {
   let backend = job.backend && job.backend !== 'auto' ? job.backend : 'hq', autoReason = null;
   if (!job.backend || job.backend === 'auto') { const tsl = usesTSL(scene); if (tsl && await hasDawn()) { backend = 'dawn'; autoReason = `TSL node ${tsl}`; } }
   const ropts = { width: W * SS, height: H * SS, toneMapping: job.tm ?? 'none', exposure: +(job.exposure ?? 1) };
+  ropts.points = job.points ?? (THREE.WebGPURenderer ? 'webgpu' : 'webgl');
   ropts.shadows = job.shadows !== undefined ? job.shadows !== '0' && job.shadows !== false : true;
   const r = backend === 'js' ? createSoftRenderer(ropts) : backend === 'wasm' ? await createWasmRenderer(ropts) : backend === 'dawn' ? await createDawnRenderer(THREE, ropts) : createHQRenderer(ropts);
   const list = frames ?? [{ t: 0 }];
