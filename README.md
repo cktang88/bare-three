@@ -15,6 +15,21 @@ Times are per-process wall time from spawn to exit, measured on a 4-vCPU Xeon wi
 
 **A real game level** (the 3d-fps Depot map: BatchedMesh, 127 WebP textures, HDR, shadows; 2 views at 640×360): the game's own Chromium screenshot harness takes **116 s and 4.9 GB**. bare-three takes **2.8 s / 435 MB** (wasm), **6.5 s / 740 MB** (hq) or **15 s / 1.8 GB** (dawn, exact). Details in [REPORT §8](docs/REPORT.md#8-a-real-game-the-3d-fps-depot-map).
 
+**All six maps of the 3d-fps game** (three r186; each level built by the game's own code with real textures, HDR sky, shadowed sun and fog; 2 views at 480×270; wall time from spawn to exit including the 1.5–7 s level build, and peak RSS):
+
+| map | point lights | `wasm` | `js` | `hq` | `dawn` (exact) |
+|---|---|---|---|---|---|
+| depot | 24 | 4.1 s, 496 MB | 5.7 s, 644 MB | 7.0 s, 658 MB | 15.6 s, 1.53 GB |
+| orchard | | 2.6 s, 388 MB | 3.8 s, 488 MB | 4.8 s, 502 MB | 10.1 s, 1.25 GB |
+| keel | | 2.2 s, 318 MB | 3.1 s, 407 MB | 3.9 s, 417 MB | 9.4 s, 1.14 GB |
+| caldera | | 2.2 s, 368 MB | 3.2 s, 460 MB | 4.5 s, 485 MB | 9.9 s, 1.20 GB |
+| saffron | | 2.7 s, 389 MB | 4.0 s, 485 MB | 4.6 s, 520 MB | 11.1 s, 1.29 GB |
+| tideway | 97 | 8.6 s, 822 MB | 9.4 s, 973 MB | 9.8 s, 946 MB | 20.5 s, 1.95 GB |
+
+Measured one run at a time on the same 4-vCPU box, with `sharp` (WebP textures) and `@napi-rs/canvas` (canvas-drawn signs and posters) installed. The scene mirrors the game's 8-light pool; with all 97 tideway lights dawn takes 16.9 s thanks to `DynamicLighting` (see [REPORT §8](docs/REPORT.md#8-a-real-game-the-3d-fps-depot-map)). Most of the memory is the level itself (geometry, physics, decoded textures), not the renderer. Most of dawn's time is shader compilation on the first frame; the second view takes 0.2–1.5 s.
+
+![wasm, js, hq, dawn (columns) for depot, orchard, keel, caldera, saffron, tideway (rows)](docs/img/fps-maps.jpg)
+
 - [docs/REPORT.md](docs/REPORT.md) covers everything we measured and tried.
 - [docs/FEATURES.md](docs/FEATURES.md) lists what each backend supports and how it differs from a real browser.
 
