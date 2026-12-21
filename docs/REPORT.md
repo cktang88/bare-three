@@ -62,6 +62,7 @@ Where the time goes (knots, WebGL, static): server 0.2 s, browser launch 0.1–0
   `--use-angle=vulkan --use-vulkan=swiftshader --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE`.
 - These combinations fail the same way: in-process GPU, no sandbox, `--disable-vulkan-surface`, Skia Graphite, ignoring the GPU blocklist, and full Chromium in new headless mode.
 - WebGL needs `--enable-unsafe-swiftshader` on recent Chromium; without it there is no software GL.
+- Chromium will not use the system's lavapipe: even with `--use-vulkan=native` and `VK_ICD_FILENAMES` pointing at lavapipe, the adapter is still `google/swiftshader`. In-browser WebGPU on a CPU box is therefore always SwiftShader, which is about 2× slower than lavapipe under Dawn in Node.
 
 ## 2. three's real WebGPURenderer in Node (the `dawn` backend)
 
