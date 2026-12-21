@@ -20,3 +20,18 @@ for (const backend of ['hq', 'js', 'wasm']) {
     } finally { fs.rmSync(out, { force: true }); }
   });
 }
+
+// three's loaders on local files: GLB with an embedded PNG (left, red) and TextureLoader with a relative path (right, green)
+const loaders = new URL('./scenes/loaders.mjs', import.meta.url).pathname;
+for (const backend of ['hq', 'js']) {
+  test(`${backend}: GLTFLoader and TextureLoader read local files`, async () => {
+    const out = path.join(os.tmpdir(), `bare-three-loaders-${backend}-${process.pid}.png`);
+    try {
+      await runJob({ scene: loaders, out, w: 64, h: 32, backend, cwd: '/nonexistent' }, THREE);
+      const img = await decodeImage(fs.readFileSync(out));
+      const px = (x, y) => Array.from(img.data.slice((y * 64 + x) * 4, (y * 64 + x) * 4 + 3));
+      assert.deepEqual(px(16, 16), [255, 0, 0], 'GLB texture');
+      assert.deepEqual(px(48, 16), [0, 255, 0], 'TextureLoader texture');
+    } finally { fs.rmSync(out, { force: true }); }
+  });
+}

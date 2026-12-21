@@ -25,7 +25,8 @@ import { createWasmRenderer } from './softwasm.mjs';
 import { createHQRenderer } from './hq.mjs';
 import { createDawnRenderer, usesTSL, widenHalfFloats } from './dawn.mjs';
 import { encodePNG } from './png.mjs';
-import { prepareImages, clearPending } from './node-images.mjs';
+import { prepareImages, clearPending, installNodeImages } from './node-images.mjs';
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -91,7 +92,13 @@ function orbitViews(THREE, scene, camera, n, elevDeg, aspect) {
 export async function runJob(job, THREE, TSL = null) {
   const t0 = performance.now();
   const W = Math.max(1, +(job.w ?? 512) | 0), H = Math.max(1, +(job.h ?? 384) | 0), SS = Math.max(1, Math.min(4, +(job.ss ?? 1) | 0));
-  const mod = await import(pathToFileURL(path.resolve(job.scene)).href + (job.bust ? `?v=${job.bust}` : ''));
+  const scenePath = path.resolve(job.scene);
+  // three's loaders without a DOM: TextureLoader/ImageLoader/ImageBitmapLoader/FileLoader read local files (relative
+  // paths: the caller's cwd, then the scene's folder), decode lazily; sharp (from the scene's project) only on need
+  let sharp;
+  const loadSharp = () => { if (sharp === undefined) { try { sharp = createRequire(scenePath)('sharp'); } catch { sharp = null; } } return sharp; };
+  if (THREE.TextureLoader) installNodeImages(THREE, { loadSharp, base: [job.cwd ?? process.cwd(), path.dirname(scenePath)] });
+  const mod = await import(pathToFileURL(scenePath).href + (job.bust ? `?v=${job.bust}` : ''));
   const made = await mod.default(THREE, TSL);
   const { scene, camera, frames } = made;
   job = { ...(made.options ?? {}), ...job };

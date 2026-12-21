@@ -1,7 +1,9 @@
 // Image decoding for three.js in Node (no DOM, no <img>, no real ImageBitmap).
 //
-// installNodeImages(THREE, { sharp?, blank? }) makes these work headless:
-//   - THREE.TextureLoader / ImageLoader .load(url)     (file paths, file: URLs, http(s) via fetch)
+// installNodeImages(THREE, { sharp?, loadSharp?, blank?, base? }) makes these work headless:
+//   - THREE.TextureLoader / ImageLoader .load(url)     (file paths, file: URLs, blob: URLs, http(s) via fetch)
+//   - THREE.FileLoader for local paths and blob: URLs   -> GLTFLoader, OBJLoader, HDRLoader, ... on local files
+//     (relative paths resolve against `base`: a directory or a list tried in order, default process.cwd())
 //   - THREE.ImageBitmapLoader and globalThis.createImageBitmap(blob | ArrayBuffer | {data,width,height})
 //     -> GLTFLoader's embedded and external textures
 //   - globalThis.__bareThreeLoadTexture(path)          (a helper for scene modules that read files themselves)
@@ -12,8 +14,9 @@
 // data === null. Right before rendering, prepareImages(scene) decodes only the images that visible materials use,
 // downscaled to fit `maxSize` (a 640x360 shot never needs a 4k texture): a game map with 127 2k WebP textures
 // went from ~1.1 GB of decoded pixels to ~100 MB. Backends that ignore textures (wasm) decode nothing.
-// PNG is decoded by bare-three itself; JPEG, WebP and AVIF need `sharp` (pass the module: it is the caller's
-// dependency). `blank: true` skips decoding and returns a 4x4 grey image (fast layout/geometry checks).
+// PNG is decoded by bare-three itself; JPEG, WebP and AVIF need `sharp` (pass the module, or `loadSharp`, a function
+// that returns it on first need: sizes of PNG/JPEG/WebP come from the header, so sharp only loads to decode).
+// Without sharp such images become a 4x4 grey placeholder, with one warning. `blank: true` skips decoding and returns a 4x4 grey image (fast layout/geometry checks).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,25 +24,60 @@ import { decodePNG } from './png.mjs';
 
 const isPNG = (b) => b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
 
-export async function decodeImage(bytes, { sharp = null, blank = false, maxSize = 0 } = {}) {
+const grey = () => ({ data: new Uint8ClampedArray(64).fill(160), width: 4, height: 4 });
+let warned = false;
+
+export async function decodeImage(bytes, { sharp = null, loadSharp = null, blank = false, maxSize = 0 } = {}) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  if (blank) return { data: new Uint8ClampedArray(64).fill(160), width: 4, height: 4 };
+  if (blank) return grey();
   if (isPNG(b) && !(sharp && maxSize)) {
-    try { const p = decodePNG(b); return { data: new Uint8ClampedArray(p.data.buffer, p.data.byteOffset, p.data.length), width: p.width, height: p.height }; }
+    try { const p = decodePNG(b); return halveToFit({ data: new Uint8ClampedArray(p.data.buffer, p.data.byteOffset, p.data.length), width: p.width, height: p.height }, maxSize); }
     catch { /* 16-bit or interlaced: fall through to sharp */ }
   }
-  if (!sharp) throw new Error('bare-three: decoding JPEG/WebP/AVIF needs sharp (installNodeImages(THREE, { sharp }))');
+  sharp ??= loadSharp?.() ?? null;
+  if (!sharp) {
+    if (!warned) { warned = true; console.error('[bare-three] JPEG/WebP/AVIF textures need sharp (npm i sharp); drawing them grey'); }
+    return grey();
+  }
   let img = sharp(b).ensureAlpha();
   if (maxSize) img = img.resize({ width: maxSize, height: maxSize, fit: 'inside', withoutEnlargement: true });
   const { data, info } = await img.raw().toBuffer({ resolveWithObject: true });
   return { data: new Uint8ClampedArray(data.buffer, data.byteOffset, data.length), width: info.width, height: info.height };
 }
 
-/** Width/height from the file header, without decoding. */
-async function imageSize(b, sharp) {
+/** 2x2 box-halve an RGBA8 image until it fits maxSize (0 = no limit). */
+function halveToFit(img, maxSize) {
+  while (maxSize && Math.max(img.width, img.height) > maxSize && img.width > 1 && img.height > 1) {
+    const { data: d, width: w } = img, nw = img.width >> 1, nh = img.height >> 1, out = new Uint8ClampedArray(nw * nh * 4);
+    for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) {
+      const a = ((2 * y) * w + 2 * x) * 4, c = a + w * 4, o = (y * nw + x) * 4;
+      for (let k = 0; k < 4; k++) out[o + k] = (d[a + k] + d[a + 4 + k] + d[c + k] + d[c + 4 + k] + 2) >> 2;
+    }
+    img = { data: out, width: nw, height: nh };
+  }
+  return img;
+}
+
+/** Width/height from the file header, without decoding (PNG, JPEG, WebP; else sharp's metadata). */
+export async function imageSize(b, sharp = null) {
   if (isPNG(b)) return { width: (b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19]) >>> 0, height: (b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23]) >>> 0 };
+  if (b[0] === 0xff && b[1] === 0xd8) { // JPEG: the first SOFn marker
+    for (let i = 2; i + 9 < b.length;) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const m = b[i + 1];
+      if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7) || m === 0xff) { i += m === 0xff ? 1 : 2; continue; }
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { width: b[i + 7] << 8 | b[i + 8], height: b[i + 5] << 8 | b[i + 6] };
+      i += 2 + (b[i + 2] << 8 | b[i + 3]);
+    }
+  }
+  if (b.length > 30 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) { // RIFF....WEBP
+    const tag = String.fromCharCode(b[12], b[13], b[14], b[15]);
+    if (tag === 'VP8 ') return { width: (b[26] | b[27] << 8) & 0x3fff, height: (b[28] | b[29] << 8) & 0x3fff };
+    if (tag === 'VP8L') { const v = (b[21] | b[22] << 8 | b[23] << 16 | b[24] << 24) >>> 0; return { width: (v & 0x3fff) + 1, height: ((v >>> 14) & 0x3fff) + 1 }; }
+    if (tag === 'VP8X') return { width: (b[24] | b[25] << 8 | b[26] << 16) + 1, height: (b[27] | b[28] << 8 | b[29] << 16) + 1 };
+  }
   if (sharp) { const m = await sharp(b).metadata(); return { width: m.width, height: m.height }; }
-  return { width: 1, height: 1 };
+  return null;
 }
 
 const pending = new Set(); // placeholders not decoded yet
@@ -51,7 +89,8 @@ export function clearPending() { pending.clear(); }
 async function lazyImage(bytes, opts, flip = false) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (opts.blank) return Object.assign(await decodeImage(b, opts), { close() {} });
-  const img = { ...(await imageSize(b, opts.sharp)), data: null, close() {} };
+  const size = (await imageSize(b, opts.sharp)) ?? (opts.loadSharp && (await imageSize(b, opts.loadSharp()))) ?? { width: 4, height: 4 };
+  const img = { ...size, data: null, close() {} };
   Object.defineProperty(img, '__bareThree', { value: { bytes: b, flip, opts }, enumerable: false, configurable: true });
   pending.add(img);
   return img;
@@ -96,14 +135,32 @@ function flipRows(img) {
   return img;
 }
 
+let bases = [];
 async function readBytes(url) {
   if (url instanceof URL) url = url.href;
-  if (/^(https?|blob|data):/.test(url)) return new Uint8Array(await (await fetch(url)).arrayBuffer());
-  const p = url.startsWith('file:') ? fileURLToPath(url) : path.resolve(url);
-  return fs.readFileSync(p);
+  if (url.startsWith('blob:')) {
+    const blob = (await import('node:buffer')).resolveObjectURL(url);
+    if (!blob) throw new Error(`bare-three: unknown blob URL ${url}`);
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  if (/^(https?|data):/.test(url)) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`bare-three: fetch ${url}: ${r.status}`);
+    return new Uint8Array(await r.arrayBuffer());
+  }
+  if (url.startsWith('file:')) return fs.readFileSync(fileURLToPath(url));
+  url = decodeURI(url.split(/[?#]/)[0]);
+  if (path.isAbsolute(url) && fs.existsSync(url)) return fs.readFileSync(url);
+  // like a browser page: relative (and root-relative) paths resolve against the base directories
+  const rel = url.replace(/^\/+/, '');
+  for (const b of bases) { const p = path.resolve(b, rel); if (fs.existsSync(p)) return fs.readFileSync(p); }
+  return fs.readFileSync(path.resolve(url));
 }
 
 export function installNodeImages(THREE, opts = {}) {
+  bases = [opts.base ?? process.cwd()].flat().filter(Boolean);
+  globalThis.self ??= globalThis; // GLTFLoader: self.URL.createObjectURL for embedded images
+  installFileLoader(THREE);
   globalThis.createImageBitmap = async (src, a, b, c, d, options) => {
     options = typeof a === 'object' ? a : options;
     const flip = options?.imageOrientation === 'flipY';
@@ -132,4 +189,27 @@ export function installNodeImages(THREE, opts = {}) {
   };
   /** Load an image file as a THREE.Texture shaped like TextureLoader's result (flipY true, decoded lazily). */
   globalThis.__bareThreeLoadTexture = async (file) => finish(new THREE.Texture(), await lazyImage(await readBytes(file), opts));
+}
+
+/** THREE.FileLoader on local files and blob: URLs (three's version needs fetch(new Request(url)), which Node
+ *  only has for http(s) and data:). Honours responseType arraybuffer | blob | json | text and the manager. */
+function installFileLoader(THREE) {
+  const FL = THREE.FileLoader?.prototype;
+  if (!FL || FL.__bareThree) return;
+  const orig = FL.load;
+  Object.defineProperty(FL, '__bareThree', { value: true });
+  FL.load = function (url, onLoad, onProgress, onError) {
+    if (url === undefined) url = '';
+    if (this.path !== undefined) url = this.path + url;
+    url = this.manager.resolveURL(url);
+    if (/^(https?|data):/.test(url)) return orig.call(this, url, onLoad, onProgress, onError);
+    this.manager.itemStart(url);
+    readBytes(url).then((b) => {
+      const buf = b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      const type = this.responseType;
+      const res = type === 'arraybuffer' ? buf : type === 'blob' ? new Blob([buf], { type: this.mimeType ?? '' })
+        : type === 'json' ? JSON.parse(new TextDecoder().decode(b)) : new TextDecoder().decode(b);
+      onLoad?.(res); this.manager.itemEnd(url);
+    }, (e) => { onError ? onError(e) : console.error(e); this.manager.itemError(url); this.manager.itemEnd(url); });
+  };
 }

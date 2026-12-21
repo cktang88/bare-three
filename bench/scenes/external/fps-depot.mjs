@@ -23,7 +23,8 @@ export default async (THREE) => {
   const require = createRequire(path.join(repo, 'package.json'));
   const textures = process.env.FPS_TEXTURES !== '0';
   // createImageBitmap / ImageBitmapLoader / TextureLoader for Node: decode PNG/JPEG/WebP/AVIF on the CPU.
-  installNodeImages(THREE, { sharp: textures ? (() => { try { return require('sharp'); } catch { return null; } })() : null, blank: !textures });
+  // sharp loads only when a texture is actually decoded (the wasm backend never does)
+  installNodeImages(THREE, { loadSharp: () => { try { return require('sharp'); } catch { return null; } }, blank: !textures, base: path.join(repo, 'public') });
   globalThis.self = globalThis;
   // Canvas-2D generated textures (signage, decals) stay blank: there is no canvas in Node.
   const ctx = new Proxy({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), createRadialGradient: () => ({ addColorStop() {} }), createLinearGradient: () => ({ addColorStop() {} }), measureText: () => ({ width: 0 }) }, { get: (o, k) => o[k] ?? (() => {}) });
