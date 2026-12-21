@@ -4,6 +4,9 @@
 //   - THREE.TextureLoader / ImageLoader .load(url)     (file paths, file: URLs, blob: URLs, http(s) via fetch)
 //   - THREE.FileLoader for local paths and blob: URLs   -> GLTFLoader, OBJLoader, HDRLoader, ... on local files
 //     (relative paths resolve against `base`: a directory or a list tried in order, default process.cwd())
+//   - document.createElement('canvas') / OffscreenCanvas with a real 2D context when @napi-rs/canvas is installed
+//     (`loadCanvas` returns the module; Skia, ~35 MB on disk): CanvasTexture labels, signs, procedural textures.
+//     Without it, a stub context that draws nothing, so scenes that paint canvases still load.
 //   - THREE.ImageBitmapLoader and globalThis.createImageBitmap(blob | ArrayBuffer | {data,width,height})
 //     -> GLTFLoader's embedded and external textures
 //   - globalThis.__bareThreeLoadTexture(path)          (a helper for scene modules that read files themselves)
@@ -102,6 +105,7 @@ async function lazyImage(bytes, opts, flip = false) {
  * @returns {Promise<{decoded:number, skipped:number, ms:number}>}
  */
 export async function prepareImages(scene, { maxSize = 1024, concurrency = 4 } = {}) {
+  snapshotCanvases(scene);
   if (!pending.size) return { decoded: 0, skipped: 0, ms: 0 };
   const t0 = performance.now();
   const want = new Map(); // image -> textures using it
@@ -161,6 +165,7 @@ export function installNodeImages(THREE, opts = {}) {
   bases = [opts.base ?? process.cwd()].flat().filter(Boolean);
   globalThis.self ??= globalThis; // GLTFLoader: self.URL.createObjectURL for embedded images
   installFileLoader(THREE);
+  installCanvas(opts.loadCanvas);
   globalThis.createImageBitmap = async (src, a, b, c, d, options) => {
     options = typeof a === 'object' ? a : options;
     const flip = options?.imageOrientation === 'flipY';
@@ -212,4 +217,55 @@ function installFileLoader(THREE) {
       onLoad?.(res); this.manager.itemEnd(url);
     }, (e) => { onError ? onError(e) : console.error(e); this.manager.itemError(url); this.manager.itemEnd(url); });
   };
+}
+
+// ---------------------------------------------------------------- canvas 2D
+let canvasModule;
+const stub2d = () => new Proxy({ canvas: null, createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+  getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }), measureText: (t) => ({ width: String(t).length * 6 }),
+  createLinearGradient: () => ({ addColorStop() {} }), createRadialGradient: () => ({ addColorStop() {} }), createPattern: () => ({}) },
+{ get: (o, k) => (k in o ? o[k] : () => {}), set: () => true });
+function makeCanvas(w = 300, h = 150) {
+  const m = canvasModule;
+  if (m?.createCanvas) {
+    const c = m.createCanvas(w, h);
+    c.style ??= {}; c.addEventListener ??= () => {}; c.removeEventListener ??= () => {};
+    Object.defineProperty(c, '__bareThreeCanvas', { value: true });
+    return c;
+  }
+  const c = { width: w, height: h, style: {}, addEventListener() {}, removeEventListener() {}, getContext: (t) => (t === '2d' ? stub2d() : null) };
+  Object.defineProperty(c, '__bareThreeCanvas', { value: 'stub' });
+  return c;
+}
+/** document.createElement('canvas') and OffscreenCanvas backed by @napi-rs/canvas (loaded on the first canvas). */
+let canvasLoader = null, triedLoader = null;
+function createCanvas(w, h) {
+  if (!canvasModule && canvasLoader && triedLoader !== canvasLoader) { triedLoader = canvasLoader; canvasModule = canvasLoader() || null; }
+  return makeCanvas(w, h);
+}
+function installCanvas(loadCanvas) {
+  const g = globalThis;
+  if (loadCanvas) canvasLoader = loadCanvas; // a later call without one (e.g. from a scene) keeps the job's loader
+  const create = createCanvas;
+  if (!g.document || g.document.__bareThree) {
+    const node = () => ({ style: {}, setAttribute() {}, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {} });
+    const el = (tag) => (String(tag).toLowerCase() === 'canvas' ? create() : node());
+    g.document = { __bareThree: true, createElement: el, createElementNS: (ns, tag) => el(tag), body: node(), head: node(), documentElement: node(),
+      getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
+  }
+  if (!g.OffscreenCanvas || g.OffscreenCanvas.__bareThree) { g.OffscreenCanvas = class { constructor(w, h) { return create(w, h); } }; g.OffscreenCanvas.__bareThree = true; }
+}
+/** CanvasTextures in the scene -> { data, width, height } snapshots every backend can upload or sample. */
+function snapshotCanvases(scene) {
+  const seen = new Set();
+  const tex = (t) => {
+    const c = t?.isTexture ? t.image : null;
+    if (!c || seen.has(t) || !c.__bareThreeCanvas) return; seen.add(t);
+    const w = c.width | 0, h = c.height | 0;
+    const d = c.__bareThreeCanvas === 'stub' ? new Uint8ClampedArray(w * h * 4) : c.getContext('2d').getImageData(0, 0, w, h).data;
+    t.image = { data: new Uint8ClampedArray(d.buffer, d.byteOffset, d.length), width: w, height: h };
+    t.needsUpdate = true;
+  };
+  scene.traverseVisible((o) => { for (const m of Array.isArray(o.material) ? o.material : o.material ? [o.material] : []) for (const v of Object.values(m)) tex(v); });
+  tex(scene.background); tex(scene.environment);
 }

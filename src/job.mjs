@@ -97,7 +97,9 @@ export async function runJob(job, THREE, TSL = null) {
   // paths: the caller's cwd, then the scene's folder), decode lazily; sharp (from the scene's project) only on need
   let sharp;
   const loadSharp = () => { if (sharp === undefined) { try { sharp = createRequire(scenePath)('sharp'); } catch { sharp = null; } } return sharp; };
-  if (THREE.TextureLoader) installNodeImages(THREE, { loadSharp, base: [job.cwd ?? process.cwd(), path.dirname(scenePath)] });
+  const own = createRequire(import.meta.url);
+  const loadCanvas = () => { for (const r of [createRequire(scenePath), own]) { try { return r('@napi-rs/canvas'); } catch {} } return null; };
+  if (THREE.TextureLoader) installNodeImages(THREE, { loadSharp, loadCanvas, base: [job.cwd ?? process.cwd(), path.dirname(scenePath)] });
   const mod = await import(pathToFileURL(scenePath).href + (job.bust ? `?v=${job.bust}` : ''));
   const made = await mod.default(THREE, TSL);
   const { scene, camera, frames } = made;

@@ -47,3 +47,18 @@ for (const backend of ['hq', 'js', 'wasm']) {
     } finally { fs.rmSync(out, { force: true }); }
   });
 }
+
+// CanvasTexture painted with the 2D API: real pixels with @napi-rs/canvas, else a stub that must not crash
+const canvasScene = new URL('./scenes/canvas.mjs', import.meta.url).pathname;
+let napi = false; try { (await import('node:module')).createRequire(import.meta.url)('@napi-rs/canvas'); napi = true; } catch {}
+for (const backend of ['hq', 'js']) {
+  test(`${backend}: canvas 2D textures (${napi ? '@napi-rs/canvas' : 'stub'})`, async () => {
+    const out = path.join(os.tmpdir(), `bare-three-canvas-${backend}-${process.pid}.png`);
+    try {
+      await runJob({ scene: canvasScene, out, w: 64, h: 32, backend }, THREE);
+      const img = await decodeImage(fs.readFileSync(out));
+      const px = (x, y) => Array.from(img.data.slice((y * 64 + x) * 4, (y * 64 + x) * 4 + 3));
+      if (napi) { assert.deepEqual(px(16, 16), [255, 0, 0]); assert.deepEqual(px(48, 16), [0, 0, 255]); }
+    } finally { fs.rmSync(out, { force: true }); }
+  });
+}
