@@ -39,7 +39,7 @@ export async function installDawn() {
   const { create, globals } = await import('webgpu');
   Object.assign(globalThis, globals);
   const g = globalThis;
-  Object.defineProperty(g, 'navigator', { value: { gpu: create([]), userAgent: 'node', hardwareConcurrency: 4 }, configurable: true });
+  Object.defineProperty(g, 'navigator', { value: { gpu: create((process.env.BARE_THREE_DAWN_FLAGS ?? '').split(' ').filter(Boolean)), userAgent: 'node', hardwareConcurrency: 4 }, configurable: true });
   g.self ??= g; g.window ??= g;
   g.requestAnimationFrame ??= (f) => setTimeout(() => f(performance.now()), 16); g.cancelAnimationFrame ??= clearTimeout;
   g.document ??= { createElementNS: () => fakeCanvas(), createElement: () => fakeCanvas(), body: { appendChild() {} } };
@@ -149,7 +149,24 @@ function prepareForWebGPU(scene, THREE) {
   const texture = (t) => {
     if (!t?.isTexture || prepared.has(t)) return; prepared.add(t);
     const img = t.image;
-    if (img?.data && !t.isDataTexture && !t.isCubeTexture && !t.isCompressedTexture) { t.isDataTexture = true; t.needsUpdate = true; cpuDecoded.add(t); }
+    if (img?.data && !t.isDataTexture && !t.isCubeTexture && !t.isCompressedTexture) {
+      t.isDataTexture = true; t.needsUpdate = true; cpuDecoded.add(t);
+      // three r186 flips data textures on the GPU, two render passes per mip level: flip the rows here instead
+      if (t.flipY) {
+        const done = flipped.get(img);
+        if (done === undefined) { flipRows(img); flipped.set(img, true); }
+        else if (!done) t.image = { ...img, data: flipRows({ ...img, data: img.data.slice() }).data };
+        t.flipY = false;
+      } else if (flipped.get(img)) t.image = { ...img, data: flipRows({ ...img, data: img.data.slice() }).data };
+      else flipped.set(img, false);
+      // three would build the mip chain on the GPU: one render pass per level, ~10 per texture, which costs
+      // seconds on lavapipe for a textured game level. A CPU box filter is ~1 ms per 512^2 texture.
+      const mipFilter = t.minFilter === THREE.LinearMipmapLinearFilter || t.minFilter === THREE.LinearMipmapNearestFilter || t.minFilter === THREE.NearestMipmapLinearFilter || t.minFilter === THREE.NearestMipmapNearestFilter;
+      if (!mipFilter) t.generateMipmaps = false;
+      else if (t.generateMipmaps && !t.mipmaps?.length && t.image.data.length === img.width * img.height * 4 && img.data.BYTES_PER_ELEMENT === 1) {
+        t.mipmaps = mipChain(t.image, t.colorSpace === THREE.SRGBColorSpace); t.generateMipmaps = false;
+      }
+    }
   };
   scene.traverse((o) => {
     const g = o.geometry;
@@ -176,8 +193,48 @@ function freeUploaded(renderer) {
   for (const t of cpuDecoded) {
     if (!textures.has(t)) continue;
     const d = textures.get(t);
-    if (d?.initialized && d.version === t.version && t.image?.data) { t.image.data = null; cpuDecoded.delete(t); }
+    if (d?.initialized && d.version === t.version && t.image?.data) { t.image.data = null; for (const m of t.mipmaps ?? []) m.data = null; cpuDecoded.delete(t); }
   }
+}
+
+const flipped = new WeakMap(); // decoded image -> rows already flipped for a flipY texture?
+function flipRows(img) {
+  const { data, width: w, height: h } = img, row = (data.length / h) | 0, tmp = new data.constructor(row);
+  for (let y = 0, z = h - 1; y < z; y++, z--) {
+    const a = y * row, b = z * row;
+    tmp.set(data.subarray(a, a + row)); data.copyWithin(a, b, b + row); data.set(tmp, b);
+  }
+  return img;
+}
+
+/** Full mip chain of an RGBA8 image (level 0 is the image itself), 2x2 box filter, in linear light for sRGB. */
+function mipChain(img, srgb) {
+  const dec = srgb ? srgbToLinear() : null;
+  const levels = [img];
+  let { width: w, height: h, data: src } = img;
+  while (w > 1 || h > 1) {
+    const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1), out = new Uint8Array(nw * nh * 4);
+    for (let y = 0; y < nh; y++) {
+      const y0 = Math.min(h - 1, y * 2) * w, y1 = Math.min(h - 1, y * 2 + 1) * w;
+      for (let x = 0; x < nw; x++) {
+        const x0 = Math.min(w - 1, x * 2), x1 = Math.min(w - 1, x * 2 + 1);
+        const a = (y0 + x0) * 4, b = (y0 + x1) * 4, c = (y1 + x0) * 4, d = (y1 + x1) * 4, o = (y * nw + x) * 4;
+        if (dec) for (let k = 0; k < 3; k++) out[o + k] = enc((dec[src[a + k]] + dec[src[b + k]] + dec[src[c + k]] + dec[src[d + k]]) * 0.25);
+        else for (let k = 0; k < 3; k++) out[o + k] = (src[a + k] + src[b + k] + src[c + k] + src[d + k] + 2) >> 2;
+        out[o + 3] = (src[a + 3] + src[b + 3] + src[c + 3] + src[d + 3] + 2) >> 2;
+      }
+    }
+    levels.push({ data: out, width: nw, height: nh });
+    src = out; w = nw; h = nh;
+  }
+  return levels;
+}
+let SL = null;
+function srgbToLinear() {
+  if (SL) return SL;
+  SL = new Float32Array(256);
+  for (let i = 0; i < 256; i++) { const v = i / 255; SL[i] = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }
+  return SL;
 }
 
 let HF = null, HS = null;
