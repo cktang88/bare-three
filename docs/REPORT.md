@@ -1,0 +1,287 @@
+# bare-three: report
+
+**Goal.** Many AI agents on a shared CPU-only Linux box (4 vCPU Xeon, AVX-512, 15 GB RAM, no GPU) want to:
+
+- spin up a three.js scene,
+- step through a few animation states or camera angles,
+- save screenshots.
+
+**Target.** 100k vertices in under 1 s and under 100 MB of RAM per shot (first ask: 50 MB). The same scenes should keep working in Chromium with a real GPU.
+
+This report records everything we tried, with the measurements. Numbers are wall time from process spawn to exit and peak RSS, measured with `bench/measure.py` (`bench/measure_tree.py` for process trees). They come from a box shared with other agents, so expect ±15–30% noise. Medians of 3 runs unless noted.
+
+- [FEATURES.md](FEATURES.md) lists what each backend supports.
+- [research/](research/) holds the version and flag research notes.
+
+## TL;DR
+
+| Approach | knots: 100k verts, 3 frames | Peak memory | Verdict |
+|---|---|---|---|
+| **Chromium + Playwright, WebGL** (what agents do today) | 1.1–1.7 s | 334–409 MB PSS (589–651 MB summed RSS, 7 processes) | baseline |
+| **Chromium + Playwright, WebGPU** (SwiftShader) | 2.0 s | 381–473 MB PSS | needs non-obvious flags, see below |
+| Chromium via a vite dev server | 2.1–2.8 s | 466–640 MB PSS | what a scaffolded agent typically does |
+| three WebGPURenderer on **Dawn in Node** + SwiftShader | 1.1 s (first frame 1.8 s on hard) | 257–364 MB | exact, heavy |
+| same, on **Mesa lavapipe** (`dawn` backend) | 0.53 s | 231–368 MB | 2× faster than SwiftShader; exact; TSL |
+| three on **Deno's wgpu** + lavapipe | 0.40–0.49 s | 194–283 MB | works; first frame 1.9 s on hard |
+| **`wasm`**: Rust/WASM SIMD Gouraud rasterizer | **0.16–0.31 s** | **62–97 MB** | fastest; untextured |
+| **`js`**: JS Gouraud rasterizer with textures | 0.29–0.46 s | 75–101 MB | portable |
+| **`hq`**: JS deferred per-pixel PBR (IBL, shadows, transmission) | 0.8–1.2 s | 95–133 MB | close to three (MAE 1–3/255) |
+| any backend through the **warm daemon** (curl client) | **~95 ms** per warm shot (wasm) | daemon ~170–200 MB PSS for 2 workers, shared by all agents | the agent path |
+
+So we have a ~10× faster, ~5× lighter screenshot path than Chromium for previews. The `hq` path is close to three's own PBR output, and three's real WebGPURenderer remains available via `dawn` for exactness and TSL.
+
+## 1. Baseline: three.js in headless Chromium, the way agents do it today
+
+`bench/chromium/shot.mjs` has two variants:
+
+- the lean one: a 30-line `node:http` static server and an importmap;
+- the common scaffold: a `vite` dev server.
+
+Both drive Playwright's Chromium (build 1243, `chromium_headless_shell`). The page creates `WebGLRenderer` or `WebGPURenderer`, renders each frame, and takes `locator('canvas').screenshot()`. Memory is the summed PSS of the whole process tree (browser, GPU, renderer, network, …), sampled every 50 ms.
+
+| scene | renderer | server | wall | peak PSS | summed RSS |
+|---|---|---|---|---|---|
+| knots100k | WebGL | static | 1.1–1.7 s | 334–350 MB | 589–603 MB |
+| knots100k | WebGL | vite | 2.8 s | 573 MB | 838 MB |
+| knots100k | WebGPU | static | 2.0 s | 381 MB | 644 MB |
+| knots100k | WebGPU | vite | 2.1 s | 560 MB | 808 MB |
+| hard | WebGL | static | 3.1 s | 409 MB | 651 MB |
+| hard | WebGPU | static | 3.8 s | 473 MB | 715 MB |
+| features | WebGL | static | 3.3 s | 373 MB | 629 MB |
+| features | WebGPU | vite | 4.6 s | 633 MB | 884 MB |
+
+Where the time goes (knots, WebGL, static): server 0.2 s, browser launch 0.1–0.15 s, page and three load 0.25–0.5 s, frames plus screenshots 0.5–0.6 s. Element screenshots cost ~150 ms each, because each one is a compositor round trip.
+
+**Gotcha: WebGPU in headless Chromium without a GPU.**
+
+- `navigator.gpu` exists only in a secure context (http://127.0.0.1 is fine; `about:blank` and `data:` are not).
+- The "obvious" flags give you an adapter and a device:
+  `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader`, optionally with `--enable-features=Vulkan`.
+- But the GPU instance is dropped on the **first canvas present** (`OperationError: Instance dropped in popErrorScope`).
+- What works is compositing through ANGLE on SwiftShader Vulkan:
+  `--use-angle=vulkan --use-vulkan=swiftshader --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE`.
+- These combinations fail the same way: in-process GPU, no sandbox, `--disable-vulkan-surface`, Skia Graphite, ignoring the GPU blocklist, and full Chromium in new headless mode.
+- WebGL needs `--enable-unsafe-swiftshader` on recent Chromium; without it there is no software GL.
+
+## 2. three's real WebGPURenderer in Node (the `dawn` backend)
+
+- **Setup.** The npm `webgpu` package (Google's dawn.node, 0.6.2) gives Node a `navigator.gpu`, with three r186 `three/webgpu` on top. `src/dawn.mjs` installs a fake canvas and a rAF polyfill, renders into a HalfFloat `RenderTarget`, reads it back, and applies ACES and sRGB on the CPU.
+- **Vulkan driver.** Chromium's **SwiftShader** ICD, or Mesa's **lavapipe** (`apt install mesa-vulkan-drivers`).
+- **Driver A/B on the hard scene.** lavapipe is the default now (`pickIcd`).
+
+  | driver | wall | first frame | steady frame | RSS |
+  |---|---|---|---|---|
+  | SwiftShader | 2.4–2.8 s | ~1.8 s | ~190 ms | 340–364 MB |
+  | lavapipe (Mesa 25.2.8) | 1.3–1.6 s | ~0.85 s | 50–70 ms | ~335 MB |
+  | lavapipe (Mesa 26.3.2 + LLVM 21, via `bin/get-mesa`) | 1.1–1.3 s | ~0.7–0.8 s | 38–48 ms | ~350 MB |
+
+  - On knots, steady frames take 36 ms on lavapipe vs 110 ms on SwiftShader.
+  - On the many-pipeline `features` scene: lavapipe 1.4 s, SwiftShader 3.1 s.
+  - `LP_NUM_THREADS=2` is best on 4 vCPU.
+- **The first frame is shader compilation.**
+  - Mesa keeps compiled shaders on disk (`~/.cache/mesa_shader_cache`). A cold cache costs 2–3.3× more: features takes 5.2 s cold vs 1.6 s warm.
+  - Even with `create(['backend=null'])` (no driver compile at all), the first frame takes 0.55–0.95 s. That remaining time is three's node builder plus Tint.
+  - dawn.node has no cross-process pipeline cache.
+  - `compileAsync()` made things worse on r186.
+- **Things that did nothing measurable:**
+  - Dawn toggles `skip_validation` and `disable_robustness`;
+  - `LP_NATIVE_VECTOR_WIDTH=128` (and **512 segfaults** on Mesa 25.2);
+  - `GALLIVM_PERF=nopt`, which only helps a cold cache;
+  - `NODEVICE_SELECT`, `VK_LOADER_LAYERS_DISABLE`.
+- **Gotchas:**
+  - `VK_ICD_FILENAMES` must be set in the **main thread** before Dawn loads. A worker thread's `process.env` is a copy the native Vulkan loader never sees: in a worker, Dawn silently finds no adapter, and three falls back to its WebGL2 backend, which then fails with `getSupportedExtensions` of null.
+  - Dawn keeps the event loop alive, so call `process.exit` when done.
+  - Each Dawn device holds ~7 MB of native memory that is not freed when a worker thread ends. The daemon runs dawn jobs in short-lived child processes.
+  - In r186, `renderer.init()` starts an internal frame loop that, through a rAF polyfill, resets `renderer.info` every tick, so triangle counts read as 0. Stop it (`renderer._animation.stop()`), or on r188 set `frameAutoUpdate = false`.
+  - Render targets get no tone mapping or output colour-space transform (a three convention). An UnsignedByte target stores linear values, so encode to sRGB on readback.
+  - lavapipe prints `maxDynamicUniformBuffersPerPipelineLayout artificially reduced` warnings; they are harmless.
+
+### Deno's built-in WebGPU (wgpu) instead of Dawn
+
+`bench/deno-webgpu.mjs` runs three's `WebGPURenderer` on Deno 2.9's `navigator.gpu` (wgpu) with lavapipe.
+
+| scene | wall | RSS | frames |
+|---|---|---|---|
+| knots | 0.40–0.49 s | 194–203 MB | 146–225 ms, then 40–47 ms |
+| hard | 2.3 s | 283 MB | first frame 1.9 s |
+
+- It is pixel-identical within MAE 0.42 of the Dawn reference.
+- It needs a rAF polyfill and an sRGB encode on readback.
+- Deno 2.9 no longer needs `--unstable-webgpu`.
+
+It is lighter than Dawn in Node, but the first-frame compile is slower, and the scene ecosystem (tsx, project imports) is Node's.
+
+## 3. Lighter runtimes
+
+Bare runtimes and with three imported:
+
+| runtime | bare | + three | + three/webgpu |
+|---|---|---|---|
+| Node 22 | 36 MB | 46–47 MB | 57 MB |
+| Bun 1.4 | 13 MB | 33 MB | |
+| Deno 2.9 | 30 MB | 79 MB | 99 MB |
+
+Full renders, 512×384, 3 frames:
+
+| scene/backend | Node 22 | Bun 1.4 | Deno 2.9 |
+|---|---|---|---|
+| knots wasm | 0.24 s, 71 MB | 0.27 s, 68 MB | 0.23 s, 82 MB |
+| knots js | 0.38 s, 75 MB | 0.28 s, 69 MB | 0.26 s, 83 MB |
+| knots hq | 0.88 s, 83 MB | 0.68 s, 92 MB | 0.52 s, 98 MB |
+| hard wasm | 0.28 s, 81 MB | 0.25 s, 82 MB | 0.20 s, 91 MB |
+| hard js | 0.46 s, 89 MB | 0.34 s, 74 MB | 0.31 s, 101 MB |
+| hard hq | 1.63 s, 125 MB | 1.44 s, 128 MB | 1.17 s, 136 MB |
+
+Newest versions (Node 26.15.1 LTS, Bun 1.5.0), measured under load:
+
+- **Node 26** is 15–25% faster on the per-pixel `hq` path (hard: 1.35–1.47 s vs 1.61–1.79 s), the same on wasm and js, and uses 10–15 MB more RSS.
+- **Bun 1.5** is faster than 1.4 (hq hard 1.39 s) and still the lightest.
+- See [research/runtimes.md](research/runtimes.md).
+
+**V8 and runtime flags:**
+
+- `--max-semi-space-size=1` trims a few MB. The daemon uses it.
+- `--single-threaded` trims more on Node 22 but makes Node 26 **slower** (wasm 233 → 307 ms).
+- `--jitless` and `--lite-mode` disable WebAssembly (the process exits) and make JS ~20× slower: unusable.
+- `--v8-pool-size=0` is slower.
+- `bun --smol` helps light jobs (knots wasm 78 MB) but slows hq by 30%.
+- For Deno: `DENO_V8_FLAGS=--max-semi-space-size=1,--single-threaded` cuts 107 → 65 MB.
+
+**Startup tricks:**
+
+- An esbuild tree-shaken bundle of three with Node flags: 56 MB, 0.33 s.
+- `NODE_COMPILE_CACHE`: no gain on unbundled ESM in our runs; 113 → 81 ms once three is bundled (Node 26).
+- A Node user-land **startup snapshot** with three preloaded (`--build-snapshot` from a CJS bundle) imports three in 63 ms vs 134 ms. The constraints make it a poor fit for arbitrary scene modules:
+  - no dynamic `import()`;
+  - scenes must be `require`d;
+  - the blob is tied to one Node binary.
+- `bun build --compile --bytecode`: 52 ms, 41 MB to a ready three.
+- The **daemon** makes all of these moot for repeated shots (see §6).
+- tsx adds ~20 MB, and Node's own TypeScript stripping (amaro) also ~20 MB.
+
+## 4. Custom CPU rasterizers
+
+The renderers walk three's scene graph directly: matrices, `getVertexPosition` for skinning and morphs, instancing, groups, lights and materials.
+
+### `js`: Gouraud in plain JS (`src/softrender.mjs`)
+
+- Per-vertex lighting in three's physical units: Lambert/π plus GGX specular, hemisphere, ambient, directional, point and spot lights.
+- An edge-function rasterizer that solves each row's covered span analytically (no per-pixel inside test).
+- Zero allocations in the hot paths; textures and alpha blending.
+- knots100k steady frames:
+
+  | resolution | frame |
+  |---|---|
+  | 512×384 | 35–40 ms |
+  | 1280×720 | ~50 ms |
+  | 2560×1440 | ~90 ms |
+
+### `wasm`: Rust no_std + SIMD128 (`rust/src/lib.rs`, 14 KB `.wasm`)
+
+- Vertex transform and shading plus raster in WebAssembly.
+- 4-pixel spans with `v128_bitselect` for the depth and colour writes.
+- Geometry is uploaded once per attribute version.
+- knots100k steady frames:
+
+  | resolution | frame |
+  |---|---|
+  | 512×384 | 18–20 ms |
+  | 1280×720 | ~31 ms |
+  | 2560×1440 | ~70 ms |
+
+- First frame 25 ms, vs 123 ms for JS.
+- One-shot wall time is 0.24 s at 62 MB with lean Node flags.
+- Gotchas:
+  - `__heap_base` is not exported from a Rust cdylib, so the JS allocator must start at the initial memory size, or it overwrites Rust statics (we hit an out-of-bounds access in `shade` from exactly this).
+  - Relaxed SIMD ships unflagged in V8 but was not needed.
+
+### `hq`: deferred per-pixel PBR in JS (`src/hq.mjs` + `src/texture.mjs`)
+
+The pipeline is shadow maps → G-buffer → full-screen shading → forward pass (transparency, transmission) → tone map:
+
+- **Direct lighting:** three's `BRDF_GGX`, `DFGApprox` and multi-scattering, physical light units, and PCF shadows with normal-offset bias.
+- **IBL from `scene.environment`:** SH9 irradiance plus a 6-level prefiltered equirect radiance stack. This approximates three's PMREM and is slightly darker at high roughness.
+- **Transmission:** screen-space, sampling the opaque HDR image along a refracted ray, the same approach as three.
+- **Textures:** trilinear mips, all wrap modes, `texture.matrix`, `channel`/uv1, and normal maps (three's `perturbNormal2Arb`).
+- **Also drawn:** clearcoat, lines, points, sprites and helpers.
+
+The first version took ~620 ms per frame on the hard scene. Moving closures out of loops and removing per-pixel allocations brought it to ~270 ms.
+
+**Fidelity against three's real WebGPURenderer on Dawn** (MAE in 8-bit levels; % of pixels off by more than 32):
+
+| scene | hq | js | wasm |
+|---|---|---|---|
+| knots | 1.19 | 1.50 | 1.50 (0.07%) |
+| features | 2.36 (1.63%) | – | 7.74 (10.3%) |
+| hard | 3.15 (1.88%) | – | – |
+
+The big remaining hq difference is TSL node graphs, which are not evaluated; `auto` routes those scenes to `dawn`.
+
+## 5. Ideas researched but not built
+
+- **headless-gl** (WebGL1 only; a WebGL2 release candidate exists) with three's WebGLRenderer. It needs Mesa GL (llvmpipe), so the cost is similar to lavapipe. It doesn't help with WebGPU or TSL.
+- **Rust wgpu or Filament/bgfx ports.** This would mean rewriting three's renderer, and we would lose fidelity with three.
+- **three-software-renderer / CanvasRenderer.** Unmaintained, and far from today's materials.
+- **A TSL → JS compiler** (a NodeBuilder that emits JS for the CPU backends). This is the way to get TSL without Dawn; future work.
+- **Porting hq's shading to WASM SIMD.** Expected ~5× faster; future work.
+- **Measuring PSS vs RSS.** RSS double counts shared pages (Chromium's processes share a lot), so we report PSS for process trees.
+
+## 6. The warm daemon
+
+`bin/bare-three` is a bash + curl client talking to `bin/daemon.mjs` over a unix socket. The daemon holds a pool of pre-warmed `worker_threads`, each with three, tsx and the wasm module loaded.
+
+**Freshness without re-imports.** Every job needs a fresh copy of the scene and of the project's own source, because agents edit files between shots. A synchronous `module.registerHooks` resolve hook (Node ≥ 22.15) appends `?bt=<job>` to every `file:` URL outside `node_modules`. Each job therefore gets a new graph for scene and project code, while three and tsx stay loaded. Workers are retired after 25 jobs, or once their heap grows, because old graphs can't be unloaded.
+
+Before this, each job used a new worker. The warm-up then cost ~220 ms of CPU per shot.
+
+| | before | after |
+|---|---|---|
+| warm sequential shot (knots wasm 256×192) | ~195 ms | **~95 ms** wall |
+
+**Other measurements:**
+- With the tower-defense game's own `.mts` scene, which imports game code through tsx, jobs take 300–350 ms; most of that is the scene's own code.
+- dawn jobs run one at a time in short-lived child processes. Daemon RSS stays at ~174 MB across dawn jobs, where it used to grow ~7 MB per job.
+- Before the review fixes, 6 concurrent requests on pool 3 took 1.19 s.
+
+**Hardening from code review:**
+- One daemon per project root (the socket name hashes the root).
+- An `flock` stops two first calls from starting rival daemons.
+- The daemon never unlinks another daemon's socket.
+- When a worker crashes, the job fails at once instead of after the 60 s timeout.
+- The queue is capped, and a job whose client went away is dropped.
+- Shutdown is graceful.
+- Jobs are capped at a pixel budget.
+- PNG writes are atomic.
+
+**Tried and rejected: tsx's `tsImport` to re-import scenes in a long-lived worker.** It took 330 ms per import, it leaks 15–40 MB per import, and it does not refresh transitive imports.
+
+## 7. Code review
+
+Three reviewers read every file. Each finding was reproduced or traced before it was fixed; the fixes are in the git history. Highlights:
+
+**JS and WASM rasterizers:**
+- They ignored WebGPU's z∈[0,1] clip convention (cameras used by WebGPURenderer carry `coordinateSystem = 2001`).
+- BackSide and mirrored flat-shaded normals were wrong.
+- Textures ignored `material.color`.
+- The wasm cache never refreshed interleaved attributes, and the wasm allocator never freed memory.
+- There was no top-left fill rule.
+- wasm did no frustum culling.
+
+**hq:**
+- Material-id overflow at 65,535 instances.
+- Lines vanished when near-clipped.
+- Environment and background rotation were inverted.
+- `receiveShadow` was ignored.
+- Skinned normals stayed in the bind pose.
+- The ortho view vector was wrong.
+- `flipY` was ignored on HDR environments.
+- Fog used Euclidean distance.
+- The light falloff clamp differed from three's.
+- Per-instance overhead was ~7 µs.
+
+**Daemon:** see §6.
+
+**PNG:**
+- A SWAR Up filter.
+- `zlib.crc32`.
+- Deflate level 1 is about 2× faster than level 3, for ~7% bigger files.
