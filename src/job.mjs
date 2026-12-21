@@ -23,7 +23,7 @@
 import { createSoftRenderer } from './softrender.mjs';
 import { createWasmRenderer } from './softwasm.mjs';
 import { createHQRenderer } from './hq.mjs';
-import { createDawnRenderer, usesTSL } from './dawn.mjs';
+import { createDawnRenderer, usesTSL, widenHalfFloats } from './dawn.mjs';
 import { encodePNG } from './png.mjs';
 import { prepareImages, clearPending } from './node-images.mjs';
 import fs from 'node:fs';
@@ -130,6 +130,7 @@ export async function runJob(job, THREE, TSL = null) {
       f.before?.(f.t);
       for (const view of views) {
         view?.();
+        widenHalfFloats(scene, THREE);
         const px = await r.render(scene, camera);
         times.push(+r.stats.ms.toFixed(1)); tris = r.stats.triangles;
         const ox = (tile % cols) * W, oy = Math.floor(tile / cols) * H;

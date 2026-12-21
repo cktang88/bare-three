@@ -136,6 +136,32 @@ export async function createDawnRenderer(THREE, opts) {
 function destroy(renderer) { const dev = renderer.backend?.device; renderer.dispose(); dev?.destroy?.(); }
 
 const prepared = new WeakSet();
+const widened = new WeakSet();
+/**
+ * Float16BufferAttribute (half-float vertex data, e.g. compacted glTF colours/positions) -> Float32BufferAttribute.
+ * three r186's WebGPU backend asks for the invalid vertex format "float16x3", and the CPU backends would read the
+ * raw half bits as numbers. Once per geometry; call before every render (new geometry may appear between frames).
+ */
+export function widenHalfFloats(scene, THREE) {
+  const fromHalf = halfToFloat();
+  scene.traverse((o) => {
+    const g = o.geometry;
+    if (!g?.attributes || widened.has(g)) return;
+    widened.add(g);
+    for (const [name, a] of Object.entries(g.attributes)) {
+      if (!a.isFloat16BufferAttribute) continue;
+      const f = new Float32Array(a.array.length);
+      for (let i = 0; i < f.length; i++) f[i] = fromHalf[a.array[i]];
+      g.setAttribute(name, new THREE.BufferAttribute(f, a.itemSize, a.normalized));
+    }
+    for (const [name, list] of Object.entries(g.morphAttributes ?? {})) list.forEach((a, i) => {
+      if (!a.isFloat16BufferAttribute) return;
+      const f = new Float32Array(a.array.length);
+      for (let j = 0; j < f.length; j++) f[j] = fromHalf[a.array[j]];
+      g.morphAttributes[name][i] = new THREE.BufferAttribute(f, a.itemSize, a.normalized);
+    });
+  });
+}
 const cpuDecoded = new Set(); // data textures we created from CPU-decoded images, freed once uploaded
 /**
  * Make WebGL-era scenes digestible for WebGPURenderer on Dawn, once per geometry/texture:
@@ -145,7 +171,6 @@ const cpuDecoded = new Set(); // data textures we created from CPU-decoded image
  *  - CPU-decoded images ({ data, width, height }, see node-images.mjs) on plain Textures: upload as data textures.
  */
 function prepareForWebGPU(scene, THREE) {
-  const fromHalf = halfToFloat();
   const texture = (t) => {
     if (!t?.isTexture || prepared.has(t)) return; prepared.add(t);
     const img = t.image;
@@ -168,19 +193,8 @@ function prepareForWebGPU(scene, THREE) {
       }
     }
   };
+  widenHalfFloats(scene, THREE);
   scene.traverse((o) => {
-    const g = o.geometry;
-    if (g && !prepared.has(g)) {
-      prepared.add(g);
-      for (const [name, a] of Object.entries(g.attributes)) {
-        if (!a.isFloat16BufferAttribute && !a.data?.array) continue;
-        if (a.isFloat16BufferAttribute) {
-          const f = new Float32Array(a.array.length);
-          for (let i = 0; i < f.length; i++) f[i] = fromHalf[a.array[i]];
-          g.setAttribute(name, new THREE.BufferAttribute(f, a.itemSize, a.normalized));
-        }
-      }
-    }
     for (const m of Array.isArray(o.material) ? o.material : o.material ? [o.material] : []) for (const v of Object.values(m)) texture(v);
   });
   texture(scene.background); texture(scene.environment);
